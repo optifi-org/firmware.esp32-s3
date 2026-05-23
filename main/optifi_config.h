@@ -1,0 +1,10 @@
+#pragma once
+
+#define OPTIFI_WIFI_SSID "kumbaya"
+#define OPTIFI_WIFI_PASSWORD "Uxy433jvce65536@"
+
+#define OPTIFI_USB_VID 0x303A
+#define OPTIFI_USB_PID 0x4001
+#define OPTIFI_USB_EP_OUT 0x01
+#define OPTIFI_USB_EP_IN 0x81
+#define OPTIFI_USB_MAX_RX_BATCH_SIZE 1600
