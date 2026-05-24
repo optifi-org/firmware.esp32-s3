@@ -4,6 +4,7 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "tusb.h"
 
 static const char *TAG = "packet_inspector";
 static uint32_t s_receive_count;

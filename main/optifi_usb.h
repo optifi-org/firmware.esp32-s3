@@ -9,9 +9,15 @@
 
 #include "optifi_config.h"
 
-typedef struct {
+typedef struct __attribute__((packed)) {
     size_t length;
     uint8_t bytes[OPTIFI_USB_MAX_RX_BATCH_SIZE];
 } optifi_usb_rx_batch_t;
 
+// Helper to manage memory for batches
+optifi_usb_rx_batch_t* optifi_alloc_batch(void);
+void optifi_free_batch(optifi_usb_rx_batch_t* batch);
+
 esp_err_t optifi_usb_start(QueueHandle_t receive_queue);
+void optifi_usb_send_credit(void);
+void optifi_usb_send_data_frame(const uint8_t *data, size_t len);
