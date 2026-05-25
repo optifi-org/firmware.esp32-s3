@@ -6,10 +6,12 @@
 #include "class/vendor/vendor_device.h"
 #include "driver/gpio.h"
 #include "freertos/semphr.h"
+#include "esp_wifi.h"
 
 static const char *TAG = "optifi_usb";
 static QueueHandle_t s_receive_queue;
-static SemaphoreHandle_t s_tx_mutex;
+static SemaphoreHandle_t s_tx_mutex = NULL;
+static SemaphoreHandle_t s_tx_cb_sem = NULL;
 
 // --- USB Descriptors ---
 static const tusb_desc_device_t descriptor_config = {
@@ -54,35 +56,56 @@ void optifi_free_batch(optifi_usb_rx_batch_t* batch) {
     free(batch);
 }
 
-void optifi_usb_send_credit(void) {
-    if (!tud_ready()) return;
-
-    uint8_t pkt_type = OPTIFI_PKT_CREDIT;
-    if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
-    tud_vendor_n_write(0, &pkt_type, sizeof(pkt_type));
-    tud_vendor_n_write_flush(0);
-    if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
+void tud_vendor_tx_cb(uint8_t itf, uint32_t sent_bytes) {
+    if (s_tx_cb_sem) {
+        xSemaphoreGive(s_tx_cb_sem);
+    }
 }
 
 void optifi_usb_send_data_frame(const uint8_t *data, size_t len) {
     if (!tud_ready() || len > UINT16_MAX) return;
 
-    uint8_t hdr[3] = {
+    uint8_t hdr[7] = {
+        'O', 'P', 'T', 'I',
         OPTIFI_PKT_DATA,
         (uint8_t)(len & 0xFF),
         (uint8_t)((len >> 8) & 0xFF)
     };
 
     if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
-    tud_vendor_n_write(0, hdr, sizeof(hdr));
-    tud_vendor_n_write(0, data, len);
-    tud_vendor_n_write_flush(0);
+    
+    uint32_t written = 0;
+    while (written < sizeof(hdr)) {
+        uint32_t avail = tud_vendor_n_write_available(0);
+        if (avail > 0) {
+            uint32_t to_write = (sizeof(hdr) - written > avail) ? avail : sizeof(hdr) - written;
+            written += tud_vendor_n_write(0, hdr + written, to_write);
+            tud_vendor_n_write_flush(0);
+        } else {
+            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(10));
+        }
+    }
+
+    written = 0;
+    while (written < len) {
+        uint32_t avail = tud_vendor_n_write_available(0);
+        if (avail > 0) {
+            uint32_t to_write = (len - written > avail) ? avail : len - written;
+            written += tud_vendor_n_write(0, data + written, to_write);
+            tud_vendor_n_write_flush(0);
+        } else {
+            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(10));
+        }
+    }
+
     if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
 }
 
-static uint8_t s_rx_state = 0; // 0=TYPE, 1=LEN_LO, 2=LEN_HI, 3=PAYLOAD
+static uint8_t s_rx_state = 0; // 0=M0, 1=M1, 2=M2, 3=M3, 4=TYPE, 5=CTRL_SUB, 6=CTRL_VAL, 7=LEN_LO, 8=LEN_HI, 9=PAYLOAD
 static uint16_t s_expected_len = 0;
 static uint16_t s_current_len = 0;
+static uint8_t s_pending_type = 0;
+static uint8_t s_ctrl_sub = 0;
 static uint8_t s_reassembly_buffer[OPTIFI_USB_MAX_RX_BATCH_SIZE];
 
 void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
@@ -99,28 +122,48 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
         for (uint32_t i = 0; i < actually_read; i++) {
             uint8_t byte = temp_buf[i];
             switch (s_rx_state) {
-                case 0: // USB_RX_WAIT_TYPE
-                    if (byte == OPTIFI_PKT_DATA) {
-                        s_expected_len = 0;
-                        s_current_len = 0;
-                        s_rx_state = 1;
+                case 0: if (byte == 'O') s_rx_state = 1; break;
+                case 1: s_rx_state = (byte == 'P') ? 2 : 0; break;
+                case 2: s_rx_state = (byte == 'T') ? 3 : 0; break;
+                case 3: s_rx_state = (byte == 'I') ? 4 : 0; break;
+                case 4: // TYPE
+                    s_pending_type = byte;
+                    if (s_pending_type == OPTIFI_PKT_CONTROL) {
+                        s_rx_state = 5;
+                    } else if (s_pending_type == OPTIFI_PKT_DATA) {
+                        s_rx_state = 7;
+                    } else {
+                        s_rx_state = 0;
                     }
                     break;
-                case 1: // USB_RX_WAIT_LEN_LO
-                    s_expected_len = byte;
-                    s_rx_state = 2;
+                case 5: // CTRL_SUB
+                    s_ctrl_sub = byte;
+                    s_rx_state = 6;
                     break;
-                case 2: // USB_RX_WAIT_LEN_HI
+                case 6: // CTRL_VAL
+                    if (s_ctrl_sub == OPTIFI_CTRL_SET_MODE) {
+                        if (byte == OPTIFI_MODE_PERFORMANCE) esp_wifi_set_ps(WIFI_PS_NONE);
+                        else if (byte == OPTIFI_MODE_BALANCED) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+                        else if (byte == OPTIFI_MODE_SAVER) esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+                        ESP_LOGI(TAG, "Dynamic Power Mode Set: %d", byte);
+                    }
+                    s_rx_state = 0;
+                    break;
+                case 7: // LEN_LO
+                    s_expected_len = byte;
+                    s_rx_state = 8;
+                    break;
+                case 8: // LEN_HI
                     s_expected_len |= ((uint16_t)byte << 8);
                     if (s_expected_len == 0 || s_expected_len > sizeof(s_reassembly_buffer)) {
                         ESP_LOGW(TAG, "Dropping invalid USB frame length: %u", s_expected_len);
-                        optifi_usb_send_credit();
                         s_rx_state = 0;
                     } else {
-                        s_rx_state = 3;
+                        s_current_len = 0;
+                        s_rx_state = 9;
                     }
                     break;
-                case 3: // USB_RX_WAIT_PAYLOAD
+                case 9: // PAYLOAD
                     s_reassembly_buffer[s_current_len++] = byte;
                     if (s_current_len >= s_expected_len) {
                         optifi_usb_rx_batch_t* batch = optifi_alloc_batch();
@@ -144,6 +187,7 @@ esp_err_t optifi_usb_start(QueueHandle_t receive_queue) {
     ESP_LOGI(TAG, "Initializing Software TinyUSB Stack with Custom Descriptors...");
     s_receive_queue = receive_queue;
     if (!s_tx_mutex) s_tx_mutex = xSemaphoreCreateMutex();
+    if (!s_tx_cb_sem) s_tx_cb_sem = xSemaphoreCreateBinary();
 
     // --- PHY KICK ---
     ESP_LOGI(TAG, "Kicking USB PHY...");

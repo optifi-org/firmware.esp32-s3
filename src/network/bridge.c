@@ -1,24 +1,10 @@
-#include <stdio.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <string.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/queue.h"
-#include "esp_system.h"
-#include "esp_log.h"
-#include "nvs_flash.h"
-#include "esp_netif.h"
-#include "esp_event.h"
-#include "esp_timer.h"
-#include "tusb.h"
-#include "optifi_config.h"
+#include "bridge.h"
+#include "nat.h"
 #include "optifi_usb.h"
-#include "wifi_status.h"
-#include <stdatomic.h>
+#include "esp_log.h"
+#include <string.h>
 
 #include "lwip/netif.h"
-#include "lwip/lwip_napt.h"
 #include "lwip/etharp.h"
 #include "lwip/icmp.h"
 #include "lwip/ip.h"
@@ -26,11 +12,9 @@
 #include "lwip/pbuf.h"
 
 static const char *TAG = "optifi_bridge";
-static const uint32_t OPTIFI_MAX_CREDITS = 32;
-static QueueHandle_t s_wifi_to_usb_queue = NULL;
-static atomic_uint_fast32_t s_pending_credits = 32;
-static uint32_t g_rx_cnt = 0;
-static uint32_t g_tx_cnt = 0;
+QueueHandle_t s_wifi_to_usb_queue = NULL;
+uint32_t g_rx_cnt = 0;
+uint32_t g_tx_cnt = 0;
 
 static struct netif *s_lwip_usb_netif = NULL;
 static struct netif *s_lwip_wifi_netif = NULL;
@@ -40,24 +24,6 @@ static netif_input_fn s_original_wifi_input = NULL;
 static const uint8_t HOST_MAC[6] = { 0x02, 0x00, 0x00, 0x13, 0x37, 0x00 };
 static const uint8_t USB_MAC[6] = { 0x02, 0x00, 0x00, 0x13, 0x37, 0x01 };
 static const uint32_t USB_HOST_IP_BE = PP_HTONL(LWIP_MAKEU32(10, 137, 137, 1));
-
-typedef struct {
-    bool active;
-    uint8_t proto;
-    uint32_t remote_ip;
-    uint16_t host_port;
-    uint16_t remote_port;
-} nat_mapping_t;
-
-static nat_mapping_t s_nat_map[32];
-
-
-
-static void restore_usb_tx_credit(void) {
-    uint_fast32_t current = atomic_load(&s_pending_credits);
-    while (current < OPTIFI_MAX_CREDITS &&
-           !atomic_compare_exchange_weak(&s_pending_credits, &current, current + 1)) {}
-}
 
 static uint16_t checksum16(const void *data, size_t len) {
     const uint8_t *bytes = (const uint8_t *)data;
@@ -101,41 +67,6 @@ static void write_be16(uint8_t *p, uint16_t v) {
     p[1] = (uint8_t)v;
 }
 
-static void remember_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port, uint16_t remote_port) {
-    size_t slot = 0;
-    for (size_t i = 0; i < sizeof(s_nat_map) / sizeof(s_nat_map[0]); i++) {
-        if (s_nat_map[i].active &&
-            s_nat_map[i].proto == proto &&
-            s_nat_map[i].remote_ip == remote_ip &&
-            s_nat_map[i].host_port == host_port &&
-            s_nat_map[i].remote_port == remote_port) {
-            return;
-        }
-        if (!s_nat_map[i].active) slot = i;
-    }
-
-    s_nat_map[slot] = (nat_mapping_t) {
-        .active = true,
-        .proto = proto,
-        .remote_ip = remote_ip,
-        .host_port = host_port,
-        .remote_port = remote_port
-    };
-}
-
-static bool find_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port, uint16_t remote_port) {
-    for (size_t i = 0; i < sizeof(s_nat_map) / sizeof(s_nat_map[0]); i++) {
-        if (s_nat_map[i].active &&
-            s_nat_map[i].proto == proto &&
-            s_nat_map[i].remote_ip == remote_ip &&
-            s_nat_map[i].host_port == host_port &&
-            s_nat_map[i].remote_port == remote_port) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool translate_outbound_wifi_frame(struct pbuf *p) {
     if (!s_lwip_wifi_netif || p->tot_len > OPTIFI_USB_MAX_RX_BATCH_SIZE) return false;
 
@@ -169,6 +100,7 @@ static bool translate_outbound_wifi_frame(struct pbuf *p) {
     }
 
     remember_nat_mapping(proto, remote_ip, host_port, remote_port);
+    /* Replace the *source* IP (originally USB host) with the bridge Wi-Fi IP */
     memcpy(&ip[12], netif_ip4_addr(s_lwip_wifi_netif), sizeof(uint32_t));
     ip[10] = 0;
     ip[11] = 0;
@@ -217,27 +149,16 @@ static bool forward_inbound_wifi_reply(struct pbuf *p) {
     uint32_t remote_ip;
     memcpy(&remote_ip, &ip[12], sizeof(remote_ip));
 
-    if (proto == IP_PROTO_ICMP && ip_len >= ihl + 8) {
-        host_port = read_be16(&l4[4]);
+    if (proto == IP_PROTO_ICMP) {
+        // Single-host NAT: Forward all ICMP directly to the host
+        // No port lookup needed.
     } else if ((proto == IP_PROTO_TCP || proto == IP_PROTO_UDP) && ip_len >= ihl + 8) {
         remote_port = read_be16(&l4[0]);
         host_port = read_be16(&l4[2]);
+        if (!find_nat_mapping(proto, remote_ip, host_port, remote_port)) return false;
     } else {
         return false;
     }
-
-    ESP_LOGI("WIFI_IN", "RX Proto=%d %d.%d.%d.%d -> %d.%d.%d.%d",
-             proto,
-             ip4_addr1((const ip4_addr_t *)&remote_ip),
-             ip4_addr2((const ip4_addr_t *)&remote_ip),
-             ip4_addr3((const ip4_addr_t *)&remote_ip),
-             ip4_addr4((const ip4_addr_t *)&remote_ip),
-             ip4_addr1((const ip4_addr_t *)&dst_ip),
-             ip4_addr2((const ip4_addr_t *)&dst_ip),
-             ip4_addr3((const ip4_addr_t *)&dst_ip),
-             ip4_addr4((const ip4_addr_t *)&dst_ip));
-
-    if (!find_nat_mapping(proto, remote_ip, host_port, remote_port)) return false;
 
     memcpy(&frame[0], HOST_MAC, sizeof(HOST_MAC));
     memcpy(&frame[6], USB_MAC, sizeof(USB_MAC));
@@ -266,7 +187,6 @@ static bool forward_inbound_wifi_reply(struct pbuf *p) {
     batch->length = p->tot_len;
     if (xQueueSend(s_wifi_to_usb_queue, &batch, 0) == pdTRUE) {
         g_tx_cnt++;
-        ESP_LOGI("WIFI_IN", "Forwarded reply to USB");
     } else {
         optifi_free_batch(batch);
     }
@@ -283,29 +203,13 @@ static err_t wifi_input_hook(struct pbuf *p, struct netif *netif) {
 
 // Sniff OUTGOING WiFi
 static err_t wifi_linkoutput_hook(struct netif *netif, struct pbuf *p) {
-    bool translated = translate_outbound_wifi_frame(p);
-    if (p->len >= 34) {
-        uint8_t *data = (uint8_t *)p->payload;
-        if (data[12] == 0x08 && data[13] == 0x00) { 
-            uint8_t *sip = &data[14 + 12];
-            uint8_t *dip = &data[14 + 16];
-            uint8_t proto = data[14 + 9];
-            ESP_LOGI("WIFI_OUT", "%s Proto=%d %d.%d.%d.%d -> %d.%d.%d.%d", 
-                     translated ? "NAT" : "PASS",
-                     proto, sip[0], sip[1], sip[2], sip[3], dip[0], dip[1], dip[2], dip[3]);
-        }
-    }
+    translate_outbound_wifi_frame(p);
     return s_original_wifi_output(netif, p);
 }
 
-static void find_lwip_netifs(void) {
+void find_lwip_netifs(void) {
     struct netif *curr = netif_list;
     while (curr) {
-        ESP_LOGI(TAG, "LwIP Netif Scan: %c%c%d %d.%d.%d.%d", 
-                 curr->name[0], curr->name[1], curr->num,
-                 ip4_addr1(netif_ip4_addr(curr)), ip4_addr2(netif_ip4_addr(curr)),
-                 ip4_addr3(netif_ip4_addr(curr)), ip4_addr4(netif_ip4_addr(curr)));
-        
         if (curr->name[0] == 'e' && curr->name[1] == 'n') s_lwip_usb_netif = curr;
         if (curr->name[0] == 's' && curr->name[1] == 't') {
             s_lwip_wifi_netif = curr;
@@ -322,34 +226,6 @@ static void find_lwip_netifs(void) {
     }
 }
 
-void enable_napt(esp_netif_t* wifi_netif) {
-    if (wifi_netif) {
-        esp_netif_set_default_netif(wifi_netif);
-        find_lwip_netifs();
-
-        struct netif *lwip_netif = netif_list;
-        while (lwip_netif) {
-            // Force Link Up and UP flags
-            lwip_netif->flags |= NETIF_FLAG_UP | NETIF_FLAG_LINK_UP | NETIF_FLAG_ETHARP;
-#ifdef NETIF_FLAG_ETHERNET
-            lwip_netif->flags |= NETIF_FLAG_ETHERNET;
-#endif
-            
-            // Enable NAPT on EVERY interface. LwIP will NAT anything that isn't for the local IP.
-            lwip_netif->napt = 1;
-            ip_napt_enable_netif(lwip_netif, 1);
-            
-            ESP_LOGI(TAG, "NAPT active on: %c%c%d (IP=%d.%d.%d.%d, Default=%s)", 
-                     lwip_netif->name[0], lwip_netif->name[1], lwip_netif->num,
-                     ip4_addr1(netif_ip4_addr(lwip_netif)), ip4_addr2(netif_ip4_addr(lwip_netif)),
-                     ip4_addr3(netif_ip4_addr(lwip_netif)), ip4_addr4(netif_ip4_addr(lwip_netif)),
-                     (lwip_netif == netif_default) ? "YES" : "NO");
-            lwip_netif = lwip_netif->next;
-        }
-        ESP_LOGI(TAG, "Bridge NAT Engine Started.");
-    }
-}
-
 static esp_err_t usb_netif_transmit(void *h, void *buffer, size_t len) {
     if (len > OPTIFI_USB_MAX_RX_BATCH_SIZE) {
         ESP_LOGW(TAG, "Dropping oversize LwIP TX frame: %u", (unsigned)len);
@@ -361,17 +237,6 @@ static esp_err_t usb_netif_transmit(void *h, void *buffer, size_t len) {
         if (batch) {
             memcpy(batch->bytes, buffer, len);
             batch->length = len;
-            
-            if (len >= 34) {
-                uint8_t *data = (uint8_t *)buffer;
-                if (data[12] == 0x08 && data[13] == 0x00) { // IPv4
-                    uint8_t *sip = &data[14 + 12];
-                    uint8_t *dip = &data[14 + 16];
-                    uint8_t proto = data[14 + 9];
-                    ESP_LOGI(TAG, "LwIP >> USB: Proto=%d %d.%d.%d.%d -> %d.%d.%d.%d", 
-                             proto, sip[0], sip[1], sip[2], sip[3], dip[0], dip[1], dip[2], dip[3]);
-                }
-            }
 
             if (xQueueSend(s_wifi_to_usb_queue, &batch, 0) == pdTRUE) g_tx_cnt++;
             else optifi_free_batch(batch);
@@ -429,14 +294,6 @@ esp_netif_t* init_usb_netif(void) {
 static void deliver_usb_frame_to_lwip(const uint8_t *frame, uint16_t len) {
     if (!s_lwip_usb_netif) return;
 
-    if (len >= 34 && frame[12] == 0x08 && frame[13] == 0x00) {
-        const uint8_t *sip = &frame[14 + 12];
-        const uint8_t *dip = &frame[14 + 16];
-        uint8_t proto = frame[14 + 9];
-        ESP_LOGI(TAG, "USB >> LwIP: Proto=%d %d.%d.%d.%d -> %d.%d.%d.%d",
-                 proto, sip[0], sip[1], sip[2], sip[3], dip[0], dip[1], dip[2], dip[3]);
-    }
-
     struct pbuf *p = pbuf_alloc(PBUF_RAW, len, PBUF_POOL);
     if (p) {
         pbuf_take(p, frame, len);
@@ -456,8 +313,6 @@ void usb_processing_task(void *pvParameters) {
     while (1) {
         if (xQueueReceive(usb_rx_queue, &batch, portMAX_DELAY) == pdTRUE) {
             deliver_usb_frame_to_lwip(batch->bytes, batch->length);
-            optifi_usb_send_credit();
-            restore_usb_tx_credit();
             optifi_free_batch(batch);
         }
     }
@@ -467,29 +322,8 @@ void usb_tx_task(void *pvParameters) {
     optifi_usb_rx_batch_t *batch = NULL;
     while (1) {
         if (xQueueReceive(s_wifi_to_usb_queue, &batch, portMAX_DELAY) == pdTRUE) {
-            while (atomic_load(&s_pending_credits) == 0) vTaskDelay(1);
             optifi_usb_send_data_frame(batch->bytes, batch->length);
-            atomic_fetch_sub(&s_pending_credits, 1);
             optifi_free_batch(batch);
         }
-    }
-}
-
-void app_main(void) {
-    nvs_flash_init();
-    esp_netif_init();
-    esp_event_loop_create_default();
-    QueueHandle_t rx_q = xQueueCreate(64, sizeof(void*));
-    s_wifi_to_usb_queue = xQueueCreate(64, sizeof(void*));
-    optifi_usb_start(rx_q);
-    init_usb_netif();
-    optifi_wifi_start();
-    while (!optifi_wifi_is_connected()) vTaskDelay(100);
-    enable_napt(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"));
-    xTaskCreatePinnedToCore(usb_processing_task, "urx", 4096, rx_q, 20, NULL, 1);
-    xTaskCreatePinnedToCore(usb_tx_task, "utx", 4096, NULL, 20, NULL, 1);
-    while (1) {
-        ESP_LOGI(TAG, "STATS | RX:%lu | TX:%lu | Credits:%lu", g_rx_cnt, g_tx_cnt, (uint32_t)atomic_load(&s_pending_credits));
-        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
