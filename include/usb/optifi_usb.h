@@ -19,5 +19,4 @@ optifi_usb_rx_batch_t* optifi_alloc_batch(void);
 void optifi_free_batch(optifi_usb_rx_batch_t* batch);
 
 esp_err_t optifi_usb_start(QueueHandle_t receive_queue);
-void optifi_usb_send_credit(void);
 void optifi_usb_send_data_frame(const uint8_t *data, size_t len);
