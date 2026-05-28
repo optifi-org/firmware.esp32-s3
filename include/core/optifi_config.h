@@ -1,7 +1,7 @@
 #pragma once
 
-#define OPTIFI_WIFI_SSID "breadOnLaptop"
-#define OPTIFI_WIFI_PASSWORD "123456789p"
+#define OPTIFI_WIFI_SSID "kumbaya"
+#define OPTIFI_WIFI_PASSWORD "Uxy433jvce65536@"
 
 #define OPTIFI_USB_VID 0x303A
 #define OPTIFI_USB_PID 0x4001
