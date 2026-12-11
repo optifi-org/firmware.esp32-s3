@@ -5,6 +5,7 @@
  */
 
 #include "wifi_status.h"
+#include <stdio.h>
 #include <string.h>
 #include "esp_event.h"
 #include "esp_log.h"
@@ -13,14 +14,12 @@
 #include "nvs_flash.h"
 #include "optifi_config.h"
 
-#include "lwip/ip_addr.h"
-#include "lwip/err.h"
-#include "lwip/opt.h"
-#include "lwip/lwip_napt.h"
-
 static const char *TAG = "optifi_wifi";
-static bool s_is_connected = false;
+static volatile bool s_is_connected = false;
+static volatile int s_last_reason = 0;
+static volatile bool s_scan_done_pending = false;
 static esp_netif_t *s_sta_netif = NULL;
+static esp_ip4_addr_t s_sta_ip = {0};
 
 bool optifi_wifi_is_connected(void) {
     return s_is_connected;
@@ -35,14 +34,25 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        wifi_event_sta_disconnected_t* event = (wifi_event_sta_disconnected_t*) event_data;
+        wifi_event_sta_disconnected_t *event = (wifi_event_sta_disconnected_t *)event_data;
         s_is_connected = false;
-        ESP_LOGW(TAG, "WiFi Disconnected (Reason: %d), retrying...", event->reason);
+        s_sta_ip.addr = 0;
+        s_last_reason = event ? event->reason : -1;
+        ESP_LOGW(TAG, "WiFi Disconnected (Reason: %d), retrying...", s_last_reason);
         esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {
+        s_scan_done_pending = true;
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         s_is_connected = true;
-        ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
-        ESP_LOGI(TAG, "WiFi Connected. IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        s_last_reason = 0;
+        if (event) {
+            s_sta_ip = event->ip_info.ip;
+        }
+        if (s_sta_netif) {
+            esp_netif_set_default_netif(s_sta_netif);
+        }
+        ESP_LOGI(TAG, "WiFi Connected. IP: " IPSTR, IP2STR(&s_sta_ip));
     }
 }
 
@@ -56,12 +66,14 @@ esp_err_t optifi_wifi_start(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
 
-    wifi_config_t wifi_config = {
-        .sta = {
-            .ssid = OPTIFI_WIFI_SSID,
-            .password = OPTIFI_WIFI_PASSWORD,
-        },
-    };
+    wifi_config_t wifi_config = {0};
+    strncpy((char *)wifi_config.sta.ssid, OPTIFI_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, OPTIFI_WIFI_PASSWORD, sizeof(wifi_config.sta.password) - 1);
+    wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    wifi_config.sta.pmf_cfg.capable = true;
+    wifi_config.sta.pmf_cfg.required = false;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -76,7 +88,66 @@ esp_err_t optifi_wifi_scan(void) {
         .ssid = NULL,
         .bssid = NULL,
         .channel = 0,
-        .show_hidden = true
+        .show_hidden = false
     };
-    return esp_wifi_scan_start(&scan_config, false); // non-blocking
+    return esp_wifi_scan_start(&scan_config, false);
+}
+
+bool optifi_wifi_consume_scan_results(char *out_csv, size_t out_cap) {
+    if (!s_scan_done_pending || !out_csv || out_cap == 0) {
+        return false;
+    }
+    s_scan_done_pending = false;
+
+    uint16_t ap_count = 0;
+    if (esp_wifi_scan_get_ap_num(&ap_count) != ESP_OK || ap_count == 0) {
+        out_csv[0] = '\0';
+        return true;
+    }
+
+    wifi_ap_record_t records[12];
+    uint16_t fetch = ap_count > 12 ? 12 : ap_count;
+    if (esp_wifi_scan_get_ap_records(&fetch, records) != ESP_OK) {
+        out_csv[0] = '\0';
+        return true;
+    }
+
+    size_t used = 0;
+    out_csv[0] = '\0';
+    for (uint16_t i = 0; i < fetch; i++) {
+        if (records[i].ssid[0] == '\0') {
+            continue;
+        }
+        int n = snprintf(
+            out_csv + used,
+            out_cap - used,
+            "%s%s",
+            used > 0 ? "," : "",
+            (const char *)records[i].ssid);
+        if (n < 0 || (size_t)n >= out_cap - used) {
+            break;
+        }
+        used += (size_t)n;
+    }
+    return true;
+}
+
+void optifi_wifi_get_info(optifi_wifi_info_t *out_info) {
+    if (!out_info) {
+        return;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->connected = s_is_connected;
+    out_info->last_reason = s_last_reason;
+    strncpy(out_info->ssid, OPTIFI_WIFI_SSID, sizeof(out_info->ssid) - 1);
+
+    if (s_is_connected) {
+        wifi_ap_record_t ap_info;
+        if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+            out_info->rssi = ap_info.rssi;
+        }
+        snprintf(out_info->ip_str, sizeof(out_info->ip_str), IPSTR, IP2STR(&s_sta_ip));
+    } else {
+        strncpy(out_info->ip_str, "0.0.0.0", sizeof(out_info->ip_str) - 1);
+    }
 }

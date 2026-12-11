@@ -6,11 +6,22 @@
 
 #pragma once
 
-#include "esp_err.h"
+#include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "esp_netif.h"
+
+typedef struct {
+    bool connected;
+    int last_reason;
+    int rssi;
+    char ssid[33];
+    char ip_str[16];
+} optifi_wifi_info_t;
 
 esp_err_t optifi_wifi_start(void);
 bool optifi_wifi_is_connected(void);
 esp_err_t optifi_wifi_scan(void);
+bool optifi_wifi_consume_scan_results(char *out_csv, size_t out_cap);
+void optifi_wifi_get_info(optifi_wifi_info_t *out_info);
 esp_netif_t* optifi_wifi_get_netif(void);

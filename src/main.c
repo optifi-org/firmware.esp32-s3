@@ -26,31 +26,71 @@ void app_main(void) {
     esp_event_loop_create_default();
 
     QueueHandle_t rx_q = xQueueCreate(32, sizeof(optifi_usb_rx_batch_t *));
-    if (!rx_q) { 
-        ESP_LOGE(TAG, "Failed to create USB RX Queue"); 
-        return; 
+    if (!rx_q) {
+        ESP_LOGE(TAG, "Failed to create USB RX Queue");
+        return;
     }
-    
-    s_wifi_to_usb_queue = xQueueCreate(32, sizeof(void*));
+
+    s_wifi_to_usb_queue = xQueueCreate(32, sizeof(void *));
     optifi_usb_start(rx_q);
     init_usb_netif();
     optifi_wifi_start();
 
-    while (!optifi_wifi_is_connected()) {
-        vTaskDelay(100);
-    }
-
-    esp_netif_set_default_netif(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"));
+    // Start USB bridge tasks immediately so host ARP & status telemetry operate even while Wi-Fi associates.
     find_lwip_netifs();
-    
     xTaskCreatePinnedToCore(usb_processing_task, "urx", 4096, rx_q, 20, NULL, 1);
     xTaskCreatePinnedToCore(usb_tx_task, "utx", 4096, NULL, 20, NULL, 1);
 
     extern uint32_t g_rx_cnt;
     extern uint32_t g_tx_cnt;
+    char status_buf[256];
+    char scan_buf[256];
+    bool hooked_wifi = false;
+    uint32_t loop_ticks = 0;
 
     while (1) {
-        ESP_LOGI(TAG, "STATS | RX:%lu | TX:%lu", g_rx_cnt, g_tx_cnt);
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        if (optifi_wifi_is_connected()) {
+            if (!hooked_wifi) {
+                esp_netif_set_default_netif(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"));
+                find_lwip_netifs();
+                hooked_wifi = true;
+            }
+        } else {
+            hooked_wifi = false;
+        }
+
+        if (optifi_usb_consume_scan_request()) {
+            optifi_wifi_scan();
+        }
+
+        if (optifi_wifi_consume_scan_results(scan_buf, sizeof(scan_buf))) {
+            char list_msg[300];
+            snprintf(list_msg, sizeof(list_msg), "WIFI_LIST|%s", scan_buf);
+            optifi_usb_send_status_frame(list_msg);
+        }
+
+        if (loop_ticks % 2 == 0) {
+            optifi_wifi_info_t info;
+            optifi_wifi_get_info(&info);
+            snprintf(
+                status_buf,
+                sizeof(status_buf),
+                "WIFI_STATUS|%d|%s|%s|%d|%d|%lu|%lu",
+                info.connected ? 1 : 0,
+                info.ssid,
+                info.ip_str,
+                info.rssi,
+                info.last_reason,
+                (unsigned long)g_rx_cnt,
+                (unsigned long)g_tx_cnt);
+            optifi_usb_send_status_frame(status_buf);
+        }
+
+        if (loop_ticks % 10 == 0) {
+            ESP_LOGI(TAG, "STATS | RX:%lu | TX:%lu | WIFI:%d", g_rx_cnt, g_tx_cnt, optifi_wifi_is_connected() ? 1 : 0);
+        }
+
+        loop_ticks++;
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }

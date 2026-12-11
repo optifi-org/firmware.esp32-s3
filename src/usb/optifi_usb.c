@@ -18,6 +18,7 @@ static const char *TAG = "optifi_usb";
 static QueueHandle_t s_receive_queue;
 static SemaphoreHandle_t s_tx_mutex = NULL;
 static SemaphoreHandle_t s_tx_cb_sem = NULL;
+static volatile bool s_scan_requested = false;
 
 // --- USB Descriptors ---
 static const tusb_desc_device_t descriptor_config = {
@@ -47,11 +48,11 @@ static const uint8_t config_descriptor[] = {
 };
 
 static const char* string_desc_arr [] = {
-    (const char[]) { 0x09, 0x04 }, 
-    "OptiFi",                     
-    "OptiFi Hardware Bridge",     
-    "123456",                     
-    "OptiFi Vendor Interface",    
+    (const char[]) { 0x09, 0x04 },
+    "OptiFi",
+    "OptiFi Hardware Bridge",
+    "123456",
+    "OptiFi Vendor Interface",
 };
 
 optifi_usb_rx_batch_t* optifi_alloc_batch(void) {
@@ -68,20 +69,20 @@ void tud_vendor_tx_cb(uint8_t itf, uint32_t sent_bytes) {
     }
 }
 
-void optifi_usb_send_data_frame(const uint8_t *data, size_t len) {
-    if (!tud_ready() || len > UINT16_MAX) return;
+static void optifi_usb_send_frame(uint8_t pkt_type, const uint8_t *data, size_t len) {
+    if (!tud_ready() || !data || len == 0 || len > UINT16_MAX) return;
 
     uint8_t hdr[7] = {
         'O', 'P', 'T', 'I',
-        OPTIFI_PKT_DATA,
+        pkt_type,
         (uint8_t)(len & 0xFF),
         (uint8_t)((len >> 8) & 0xFF)
     };
 
     if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
-    
+
     uint32_t written = 0;
-    while (written < sizeof(hdr)) {
+    while (written < sizeof(hdr) && tud_ready()) {
         uint32_t avail = tud_vendor_n_write_available(0);
         if (avail > 0) {
             uint32_t to_write = (sizeof(hdr) - written > avail) ? avail : sizeof(hdr) - written;
@@ -93,7 +94,7 @@ void optifi_usb_send_data_frame(const uint8_t *data, size_t len) {
     }
 
     written = 0;
-    while (written < len) {
+    while (written < len && tud_ready()) {
         uint32_t avail = tud_vendor_n_write_available(0);
         if (avail > 0) {
             uint32_t to_write = (len - written > avail) ? avail : len - written;
@@ -107,6 +108,21 @@ void optifi_usb_send_data_frame(const uint8_t *data, size_t len) {
     if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
 }
 
+void optifi_usb_send_data_frame(const uint8_t *data, size_t len) {
+    optifi_usb_send_frame(OPTIFI_PKT_DATA, data, len);
+}
+
+void optifi_usb_send_status_frame(const char *status_text) {
+    if (!status_text) return;
+    optifi_usb_send_frame(OPTIFI_PKT_STATUS, (const uint8_t *)status_text, strlen(status_text));
+}
+
+bool optifi_usb_consume_scan_request(void) {
+    if (!s_scan_requested) return false;
+    s_scan_requested = false;
+    return true;
+}
+
 static uint8_t s_rx_state = 0; // 0=M0, 1=M1, 2=M2, 3=M3, 4=TYPE, 5=CTRL_SUB, 6=CTRL_VAL, 7=LEN_LO, 8=LEN_HI, 9=PAYLOAD
 static uint16_t s_expected_len = 0;
 static uint16_t s_current_len = 0;
@@ -116,7 +132,7 @@ static uint8_t s_reassembly_buffer[OPTIFI_USB_MAX_RX_BATCH_SIZE];
 
 void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
     if (!s_receive_queue) return;
-    
+
     uint32_t available = tud_vendor_n_available(itf);
     if (available == 0) return;
 
@@ -124,7 +140,7 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
     while (available > 0) {
         uint32_t to_read = (available > sizeof(temp_buf)) ? sizeof(temp_buf) : available;
         uint32_t actually_read = tud_vendor_n_read(itf, temp_buf, to_read);
-        
+
         for (uint32_t i = 0; i < actually_read; i++) {
             uint8_t byte = temp_buf[i];
             switch (s_rx_state) {
@@ -152,6 +168,9 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
                         else if (byte == OPTIFI_MODE_BALANCED) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
                         else if (byte == OPTIFI_MODE_SAVER) esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
                         ESP_LOGI(TAG, "Dynamic Power Mode Set: %d", byte);
+                    } else if (s_ctrl_sub == OPTIFI_CTRL_SCAN) {
+                        s_scan_requested = true;
+                        ESP_LOGI(TAG, "WiFi Scan Control Requested");
                     }
                     s_rx_state = 0;
                     break;

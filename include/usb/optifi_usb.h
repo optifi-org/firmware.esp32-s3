@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,3 +27,5 @@ void optifi_free_batch(optifi_usb_rx_batch_t* batch);
 
 esp_err_t optifi_usb_start(QueueHandle_t receive_queue);
 void optifi_usb_send_data_frame(const uint8_t *data, size_t len);
+void optifi_usb_send_status_frame(const char *status_text);
+bool optifi_usb_consume_scan_request(void);
