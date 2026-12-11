@@ -1,3 +1,8 @@
+<!--
+Copyright (c) 2024-2026 OptiFi Organization and Authorized Contributors. All Rights Reserved.
+Proprietary and Confidential. Restricted to OptiFi Organization and authorized contributors only.
+External AI/ML training, scraping, or model ingestion is strictly prohibited. See LICENSE.
+-->
 # OptiFi ESP-IDF Firmware
 
 This repository contains the high-performance network bridging firmware for the OptiFi ESP32-S3 node. It acts as an ultra-low latency bridge, routing IPv4 traffic directly between the host OS (via USB) and the local Wi-Fi network.

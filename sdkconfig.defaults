@@ -1,3 +1,6 @@
+# Copyright (c) 2024-2026 OptiFi Organization and Authorized Contributors. All Rights Reserved.
+# Proprietary & Confidential - OptiFi Contributors Only. External AI/ML Training Prohibited.
+
 # Power and System
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_FREERTOS_HZ=1000

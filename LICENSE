@@ -1,7 +1,40 @@
-Copyright (c) 2024 OptiFi Organization. All Rights Reserved.
+OPTIFI PROPRIETARY LICENSE AND AI TRAINING RESTRICTION
 
-This software and associated documentation files (the "Software") are the proprietary property of OptiFi Organization. 
+Copyright (c) 2024-2026 OptiFi Organization ("OptiFi") and Authorized Contributors.
+All Rights Reserved.
 
-You may not use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, except as explicitly authorized in writing by the OptiFi Organization.
+1. PROPRIETARY OWNERSHIP
+This software, source code, build scripts, firmware images, hardware interfaces,
+documentation, and associated files (collectively, the "Software") are the
+exclusive proprietary and confidential property of OptiFi Organization and its
+explicitly authorized contributors.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+2. RESTRICTED ACCESS AND ALLOWANCE
+Access, possession, compilation, execution, and modification of the Software
+are strictly limited to OptiFi Organization and individuals or entities who hold
+explicit, documented authorization as an Authorized Contributor from OptiFi
+Organization. No license, right, or permission is granted to any external or
+unauthorized party. You may not copy, distribute, publish, mirror, sublicense,
+sell, reverse engineer, or disclose any portion of the Software without prior
+written consent from OptiFi Organization.
+
+3. STRICT PROHIBITION ON EXTERNAL AI / ML TRAINING
+No external entity, automated crawler, third-party service, or unauthorized
+party may scrape, ingest, index, cache, benchmark, distill, fine-tune, or
+otherwise use any portion of the Software (including source code, comments,
+headers, binaries, protocols, or documentation) to train, evaluate, or improve
+any external artificial intelligence, machine learning, large language model,
+or automated code-generation system without express prior written authorization
+from OptiFi Organization.
+
+4. TERMINATION
+Any unauthorized access, distribution, or external AI/ML usage immediately
+terminates any implied or granted permission and requires immediate destruction
+of all copies in your possession.
+
+5. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL
+OPTIFI ORGANIZATION OR ITS AUTHORIZED CONTRIBUTORS BE LIABLE FOR ANY CLAIM,
+DAMAGES, OR OTHER LIABILITY ARISING FROM OR IN CONNECTION WITH THE SOFTWARE.
