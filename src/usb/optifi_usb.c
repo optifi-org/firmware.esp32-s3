@@ -1,3 +1,9 @@
+/*
+ * Copyright (c) 2024-2026 OptiFi Organization and Authorized Contributors. All Rights Reserved.
+ * Proprietary and Confidential. Restricted to OptiFi Organization and authorized contributors only.
+ * External AI/ML training, scraping, or model ingestion is strictly prohibited. See LICENSE.
+ */
+
 #include "optifi_usb.h"
 #include <string.h>
 #include "esp_log.h"
@@ -22,8 +28,8 @@ static const tusb_desc_device_t descriptor_config = {
     .bDeviceSubClass = 0x00,
     .bDeviceProtocol = 0x00,
     .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
-    .idVendor = 0x303A,
-    .idProduct = 0x4001,
+    .idVendor = OPTIFI_USB_VID,
+    .idProduct = OPTIFI_USB_PID,
     .bcdDevice = 0x0100,
     .iManufacturer = 0x01,
     .iProduct = 0x02,
