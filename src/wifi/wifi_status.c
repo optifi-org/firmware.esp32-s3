@@ -18,6 +18,7 @@ static const char *TAG = "optifi_wifi";
 static volatile bool s_is_connected = false;
 static volatile int s_last_reason = 0;
 static volatile bool s_scan_done_pending = false;
+static volatile bool s_scan_in_progress = false;
 static esp_netif_t *s_sta_netif = NULL;
 static esp_ip4_addr_t s_sta_ip = {0};
 
@@ -39,9 +40,15 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         s_sta_ip.addr = 0;
         s_last_reason = event ? event->reason : -1;
         ESP_LOGW(TAG, "WiFi Disconnected (Reason: %d), retrying...", s_last_reason);
-        esp_wifi_connect();
+        if (!s_scan_in_progress) {
+            esp_wifi_connect();
+        }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {
+        s_scan_in_progress = false;
         s_scan_done_pending = true;
+        if (!s_is_connected) {
+            esp_wifi_connect();
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         s_is_connected = true;
@@ -74,6 +81,8 @@ esp_err_t optifi_wifi_start(void)
     wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     wifi_config.sta.pmf_cfg.capable = true;
     wifi_config.sta.pmf_cfg.required = false;
+    wifi_config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    wifi_config.sta.failure_retry_cnt = 3;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -90,7 +99,16 @@ esp_err_t optifi_wifi_scan(void) {
         .channel = 0,
         .show_hidden = false
     };
-    return esp_wifi_scan_start(&scan_config, false);
+    s_scan_in_progress = true;
+    esp_err_t err = esp_wifi_scan_start(&scan_config, false);
+    if (err == ESP_ERR_WIFI_STATE) {
+        esp_wifi_disconnect();
+        err = esp_wifi_scan_start(&scan_config, false);
+    }
+    if (err != ESP_OK) {
+        s_scan_in_progress = false;
+    }
+    return err;
 }
 
 bool optifi_wifi_consume_scan_results(char *out_csv, size_t out_cap) {

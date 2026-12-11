@@ -6,6 +6,10 @@
 
 #pragma once
 
+#ifdef OPTIFI_HAS_BUILD_OVERRIDES
+#include "optifi_build_overrides.h"
+#endif
+
 #ifndef OPTIFI_BUILD_SERIES
 #define OPTIFI_BUILD_SERIES "Standalone"
 #endif
