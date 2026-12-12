@@ -21,11 +21,18 @@ typedef struct __attribute__((packed)) {
     uint8_t bytes[OPTIFI_USB_MAX_RX_BATCH_SIZE];
 } optifi_usb_rx_batch_t;
 
-// Helper to manage memory for batches
+// Static PSRAM/SRAM buffer pool (zero malloc/free per packet)
 optifi_usb_rx_batch_t* optifi_alloc_batch(void);
 void optifi_free_batch(optifi_usb_rx_batch_t* batch);
 
 esp_err_t optifi_usb_start(QueueHandle_t receive_queue);
 void optifi_usb_send_data_frame(const uint8_t *data, size_t len);
+void optifi_usb_send_data_frame_batched(const uint8_t *data, size_t len, bool flush_now);
+void optifi_usb_flush(void);
 void optifi_usb_send_status_frame(const char *status_text);
+void optifi_usb_send_log_bin(uint8_t level, uint8_t tag_id, uint16_t event_id,
+                             int32_t arg0, int32_t arg1, int32_t arg2);
+void optifi_usb_send_wifi_bin(const optifi_bin_wifi_status_t *wifi);
+void optifi_usb_send_sys_bin(const optifi_bin_sys_stats_t *sys);
 bool optifi_usb_consume_scan_request(void);
+void optifi_usb_flush_pending_events(void);

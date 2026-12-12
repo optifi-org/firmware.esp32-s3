@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "esp_netif.h"
+#include "optifi_config.h"
 
 typedef struct {
     bool connected;
@@ -24,4 +25,6 @@ bool optifi_wifi_is_connected(void);
 esp_err_t optifi_wifi_scan(void);
 bool optifi_wifi_consume_scan_results(char *out_csv, size_t out_cap);
 void optifi_wifi_get_info(optifi_wifi_info_t *out_info);
+void optifi_wifi_get_bin_info(optifi_bin_wifi_status_t *out_info, uint32_t fw_rx, uint32_t fw_tx);
+bool optifi_wifi_consume_events(bool *out_connected, bool *out_disconnected, int *out_reason, int *out_rssi, uint8_t out_ip[4]);
 esp_netif_t* optifi_wifi_get_netif(void);

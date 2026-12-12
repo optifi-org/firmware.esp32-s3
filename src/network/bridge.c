@@ -17,7 +17,6 @@
 #include "lwip/ip4_addr.h"
 #include "lwip/pbuf.h"
 
-static const char *TAG = "optifi_bridge";
 QueueHandle_t s_wifi_to_usb_queue = NULL;
 uint32_t g_rx_cnt = 0;
 uint32_t g_tx_cnt = 0;
@@ -233,8 +232,9 @@ void find_lwip_netifs(void) {
 }
 
 static esp_err_t usb_netif_transmit(void *h, void *buffer, size_t len) {
+    (void)h;
     if (len > OPTIFI_USB_MAX_RX_BATCH_SIZE) {
-        ESP_LOGW(TAG, "Dropping oversize LwIP TX frame: %u", (unsigned)len);
+        optifi_usb_send_log_bin(OPTIFI_LOG_LVL_WARN, OPTIFI_LOG_TAG_NET, OPTIFI_EVT_ESP_LWIP_OVERSIZE, (int32_t)len, 0, 0);
         return ESP_ERR_INVALID_SIZE;
     }
 
@@ -325,11 +325,28 @@ void usb_processing_task(void *pvParameters) {
 }
 
 void usb_tx_task(void *pvParameters) {
+    (void)pvParameters;
     optifi_usb_rx_batch_t *batch = NULL;
     while (1) {
         if (xQueueReceive(s_wifi_to_usb_queue, &batch, portMAX_DELAY) == pdTRUE) {
-            optifi_usb_send_data_frame(batch->bytes, batch->length);
+            size_t batched_bytes = batch->length;
+            uint32_t batched_frames = 1;
+            bool more_waiting = (uxQueueMessagesWaiting(s_wifi_to_usb_queue) > 0);
+            optifi_usb_send_data_frame_batched(batch->bytes, batch->length, !more_waiting);
             optifi_free_batch(batch);
+
+            while (more_waiting &&
+                   batched_frames < OPTIFI_USB_TX_BATCH_MAX_FRAMES &&
+                   batched_bytes < OPTIFI_USB_TX_BATCH_BYTES &&
+                   xQueueReceive(s_wifi_to_usb_queue, &batch, 0) == pdTRUE) {
+                batched_bytes += batch->length;
+                batched_frames++;
+                more_waiting = (uxQueueMessagesWaiting(s_wifi_to_usb_queue) > 0) &&
+                               (batched_frames < OPTIFI_USB_TX_BATCH_MAX_FRAMES) &&
+                               (batched_bytes < OPTIFI_USB_TX_BATCH_BYTES);
+                optifi_usb_send_data_frame_batched(batch->bytes, batch->length, !more_waiting);
+                optifi_free_batch(batch);
+            }
         }
     }
 }

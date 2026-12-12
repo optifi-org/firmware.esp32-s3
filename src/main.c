@@ -5,6 +5,7 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -76,12 +77,23 @@ void app_main(void) {
 
     extern uint32_t g_rx_cnt;
     extern uint32_t g_tx_cnt;
-    char status_buf[256];
     char scan_buf[256];
     bool hooked_wifi = false;
+    bool sent_boot_log = false;
     uint32_t loop_ticks = 0;
 
     while (1) {
+        if (!sent_boot_log) {
+            optifi_usb_send_log_bin(
+                OPTIFI_LOG_LVL_INFO,
+                OPTIFI_LOG_TAG_CORE,
+                OPTIFI_EVT_ESP_BOOT,
+                (int32_t)app_bytes,
+                (int32_t)part_bytes,
+                (int32_t)flash_bytes);
+            sent_boot_log = true;
+        }
+
         if (optifi_wifi_is_connected()) {
             if (!hooked_wifi) {
                 esp_netif_set_default_netif(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"));
@@ -92,7 +104,44 @@ void app_main(void) {
             hooked_wifi = false;
         }
 
+        optifi_usb_flush_pending_events();
+
+        bool wifi_conn = false;
+        bool wifi_disc = false;
+        int disc_reason = 0;
+        int conn_rssi = 0;
+        uint8_t conn_ip[4] = {0};
+        if (optifi_wifi_consume_events(&wifi_conn, &wifi_disc, &disc_reason, &conn_rssi, conn_ip)) {
+            if (wifi_disc) {
+                optifi_usb_send_log_bin(
+                    OPTIFI_LOG_LVL_WARN,
+                    OPTIFI_LOG_TAG_WIFI,
+                    OPTIFI_EVT_ESP_WIFI_DISC,
+                    disc_reason,
+                    0,
+                    0);
+            }
+            if (wifi_conn) {
+                int32_t packed_ip = 0;
+                memcpy(&packed_ip, conn_ip, 4);
+                optifi_usb_send_log_bin(
+                    OPTIFI_LOG_LVL_INFO,
+                    OPTIFI_LOG_TAG_WIFI,
+                    OPTIFI_EVT_ESP_WIFI_CONN,
+                    packed_ip,
+                    conn_rssi,
+                    0);
+            }
+        }
+
         if (optifi_usb_consume_scan_request()) {
+            optifi_usb_send_log_bin(
+                OPTIFI_LOG_LVL_INFO,
+                OPTIFI_LOG_TAG_WIFI,
+                OPTIFI_EVT_ESP_WIFI_SCAN_REQ,
+                0,
+                0,
+                0);
             optifi_wifi_scan();
         }
 
@@ -103,50 +152,32 @@ void app_main(void) {
         }
 
         if (loop_ticks % 2 == 0) {
-            optifi_wifi_info_t info;
-            optifi_wifi_get_info(&info);
-            snprintf(
-                status_buf,
-                sizeof(status_buf),
-                "WIFI_STATUS|%d|%s|%s|%d|%d|%lu|%lu",
-                info.connected ? 1 : 0,
-                info.ssid,
-                info.ip_str,
-                info.rssi,
-                info.last_reason,
-                (unsigned long)g_rx_cnt,
-                (unsigned long)g_tx_cnt);
-            optifi_usb_send_status_frame(status_buf);
+            optifi_bin_wifi_status_t wifi_bin;
+            optifi_wifi_get_bin_info(&wifi_bin, g_rx_cnt, g_tx_cnt);
+            optifi_usb_send_wifi_bin(&wifi_bin);
         }
 
         if (loop_ticks % 4 == 0) {
-            const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-            const size_t int_total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
-            const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-            const size_t psram_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
-            snprintf(
-                status_buf,
-                sizeof(status_buf),
-                "ESP_SYS|%u|%u|%u|%u|%lu|%lu|%lu",
-                (unsigned)int_free,
-                (unsigned)int_total,
-                (unsigned)psram_free,
-                (unsigned)psram_total,
-                (unsigned long)app_bytes,
-                (unsigned long)part_bytes,
-                (unsigned long)flash_bytes);
-            optifi_usb_send_status_frame(status_buf);
+            optifi_bin_sys_stats_t sys_bin = {
+                .int_free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                .int_total = (uint32_t)heap_caps_get_total_size(MALLOC_CAP_INTERNAL),
+                .psram_free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                .psram_total = (uint32_t)heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
+                .app_bytes = app_bytes,
+                .part_bytes = part_bytes,
+                .flash_bytes = flash_bytes,
+            };
+            optifi_usb_send_sys_bin(&sys_bin);
         }
 
         if (loop_ticks % 10 == 0) {
-            ESP_LOGI(
-                TAG,
-                "STATS | RX:%lu | TX:%lu | WIFI:%d | HEAP:%u/%u",
-                g_rx_cnt,
-                g_tx_cnt,
-                optifi_wifi_is_connected() ? 1 : 0,
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            optifi_usb_send_log_bin(
+                OPTIFI_LOG_LVL_INFO,
+                OPTIFI_LOG_TAG_CORE,
+                OPTIFI_EVT_ESP_STATS,
+                (int32_t)g_rx_cnt,
+                (int32_t)g_tx_cnt,
+                optifi_wifi_is_connected() ? 1 : 0);
         }
 
         loop_ticks++;

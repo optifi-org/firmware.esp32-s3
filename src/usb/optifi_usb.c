@@ -6,7 +6,9 @@
 
 #include "optifi_usb.h"
 #include <string.h>
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "tinyusb.h"
 #include "tusb.h"
 #include "class/vendor/vendor_device.h"
@@ -16,9 +18,15 @@
 
 static const char *TAG = "optifi_usb";
 static QueueHandle_t s_receive_queue;
+static QueueHandle_t s_batch_pool = NULL;
+static optifi_usb_rx_batch_t *s_pool_slab = NULL;
 static SemaphoreHandle_t s_tx_mutex = NULL;
 static SemaphoreHandle_t s_tx_cb_sem = NULL;
 static volatile bool s_scan_requested = false;
+static volatile bool s_pending_mode_log = false;
+static volatile uint8_t s_pending_mode_val = 0;
+static volatile uint16_t s_pending_bad_len = 0;
+static volatile uint32_t s_pool_drop_count = 0;
 
 // --- USB Descriptors ---
 static const tusb_desc_device_t descriptor_config = {
@@ -55,15 +63,43 @@ static const char* string_desc_arr [] = {
     "OptiFi Vendor Interface",
 };
 
+static void optifi_usb_init_pool(void) {
+    if (s_batch_pool) return;
+    s_batch_pool = xQueueCreate(OPTIFI_USB_POOL_SLOTS, sizeof(optifi_usb_rx_batch_t *));
+    if (!s_batch_pool) return;
+
+    const size_t total_bytes = (size_t)OPTIFI_USB_POOL_SLOTS * sizeof(optifi_usb_rx_batch_t);
+    s_pool_slab = (optifi_usb_rx_batch_t *)heap_caps_malloc(total_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_pool_slab) {
+        s_pool_slab = (optifi_usb_rx_batch_t *)heap_caps_malloc(total_bytes, MALLOC_CAP_DEFAULT);
+    }
+    if (!s_pool_slab) return;
+
+    for (size_t i = 0; i < OPTIFI_USB_POOL_SLOTS; i++) {
+        optifi_usb_rx_batch_t *slot = &s_pool_slab[i];
+        xQueueSend(s_batch_pool, &slot, 0);
+    }
+}
+
 optifi_usb_rx_batch_t* optifi_alloc_batch(void) {
-    return malloc(sizeof(optifi_usb_rx_batch_t));
+    optifi_usb_rx_batch_t *batch = NULL;
+    if (s_batch_pool && xQueueReceive(s_batch_pool, &batch, 0) == pdTRUE) {
+        return batch;
+    }
+    s_pool_drop_count++;
+    return NULL;
 }
 
 void optifi_free_batch(optifi_usb_rx_batch_t* batch) {
-    free(batch);
+    if (!batch) return;
+    if (!s_batch_pool || xQueueSend(s_batch_pool, &batch, 0) != pdTRUE) {
+        s_pool_drop_count++;
+    }
 }
 
 void tud_vendor_tx_cb(uint8_t itf, uint32_t sent_bytes) {
+    (void)itf;
+    (void)sent_bytes;
     if (s_tx_cb_sem) {
         xSemaphoreGive(s_tx_cb_sem);
     }
@@ -78,12 +114,12 @@ static void optifi_usb_write_chunked(const uint8_t *buf, size_t len) {
             written += tud_vendor_n_write(0, buf + written, to_write);
         } else {
             tud_vendor_n_write_flush(0);
-            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(5));
+            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(2));
         }
     }
 }
 
-static void optifi_usb_send_frame(uint8_t pkt_type, const uint8_t *data, size_t len) {
+static void optifi_usb_send_frame_ex(uint8_t pkt_type, const uint8_t *data, size_t len, bool flush_now) {
     if (!tud_ready() || !data || len == 0 || len > UINT16_MAX) return;
 
     uint8_t hdr[7] = {
@@ -97,7 +133,7 @@ static void optifi_usb_send_frame(uint8_t pkt_type, const uint8_t *data, size_t 
 
     optifi_usb_write_chunked(hdr, sizeof(hdr));
     optifi_usb_write_chunked(data, len);
-    if (tud_ready()) {
+    if (flush_now && tud_ready()) {
         tud_vendor_n_write_flush(0);
     }
 
@@ -105,12 +141,66 @@ static void optifi_usb_send_frame(uint8_t pkt_type, const uint8_t *data, size_t 
 }
 
 void optifi_usb_send_data_frame(const uint8_t *data, size_t len) {
-    optifi_usb_send_frame(OPTIFI_PKT_DATA, data, len);
+    optifi_usb_send_frame_ex(OPTIFI_PKT_DATA, data, len, true);
+}
+
+void optifi_usb_send_data_frame_batched(const uint8_t *data, size_t len, bool flush_now) {
+    optifi_usb_send_frame_ex(OPTIFI_PKT_DATA, data, len, flush_now);
+}
+
+void optifi_usb_flush(void) {
+    if (!tud_ready()) return;
+    if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
+    if (tud_ready()) {
+        tud_vendor_n_write_flush(0);
+    }
+    if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
 }
 
 void optifi_usb_send_status_frame(const char *status_text) {
     if (!status_text) return;
-    optifi_usb_send_frame(OPTIFI_PKT_STATUS, (const uint8_t *)status_text, strlen(status_text));
+    optifi_usb_send_frame_ex(OPTIFI_PKT_STATUS, (const uint8_t *)status_text, strlen(status_text), true);
+}
+
+void optifi_usb_send_log_bin(uint8_t level, uint8_t tag_id, uint16_t event_id,
+                             int32_t arg0, int32_t arg1, int32_t arg2) {
+    if (!tud_ready()) return;
+    optifi_bin_log_t rec = {
+        .ts_ms = (uint32_t)(esp_timer_get_time() / 1000ULL),
+        .event_id = event_id,
+        .level = level,
+        .tag_id = tag_id,
+        .args = {arg0, arg1, arg2},
+    };
+    optifi_usb_send_frame_ex(OPTIFI_PKT_LOG_BIN, (const uint8_t *)&rec, sizeof(rec), true);
+}
+
+void optifi_usb_send_wifi_bin(const optifi_bin_wifi_status_t *wifi) {
+    if (!wifi) return;
+    optifi_usb_send_frame_ex(OPTIFI_PKT_WIFI_BIN, (const uint8_t *)wifi, sizeof(*wifi), true);
+}
+
+void optifi_usb_send_sys_bin(const optifi_bin_sys_stats_t *sys) {
+    if (!sys) return;
+    optifi_usb_send_frame_ex(OPTIFI_PKT_SYS_BIN, (const uint8_t *)sys, sizeof(*sys), true);
+}
+
+void optifi_usb_flush_pending_events(void) {
+    if (s_pending_mode_log) {
+        uint8_t mode = s_pending_mode_val;
+        s_pending_mode_log = false;
+        optifi_usb_send_log_bin(OPTIFI_LOG_LVL_INFO, OPTIFI_LOG_TAG_USB, OPTIFI_EVT_ESP_USB_MODE, mode, 0, 0);
+    }
+    if (s_pending_bad_len != 0) {
+        uint16_t bad = s_pending_bad_len;
+        s_pending_bad_len = 0;
+        optifi_usb_send_log_bin(OPTIFI_LOG_LVL_WARN, OPTIFI_LOG_TAG_USB, OPTIFI_EVT_ESP_USB_BAD_LEN, bad, 0, 0);
+    }
+    if (s_pool_drop_count != 0) {
+        uint32_t drops = s_pool_drop_count;
+        s_pool_drop_count = 0;
+        optifi_usb_send_log_bin(OPTIFI_LOG_LVL_WARN, OPTIFI_LOG_TAG_BRIDGE, OPTIFI_EVT_ESP_POOL_DROP, (int32_t)drops, 0, 0);
+    }
 }
 
 bool optifi_usb_consume_scan_request(void) {
@@ -185,10 +275,10 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
                         if (byte == OPTIFI_MODE_PERFORMANCE) esp_wifi_set_ps(WIFI_PS_NONE);
                         else if (byte == OPTIFI_MODE_BALANCED) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
                         else if (byte == OPTIFI_MODE_SAVER) esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
-                        ESP_LOGI(TAG, "Dynamic Power Mode Set: %d", byte);
+                        s_pending_mode_val = byte;
+                        s_pending_mode_log = true;
                     } else if (s_ctrl_sub == OPTIFI_CTRL_SCAN) {
                         s_scan_requested = true;
-                        ESP_LOGI(TAG, "WiFi Scan Control Requested");
                     }
                     s_rx_state = 0;
                     break;
@@ -199,7 +289,7 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
                 case 8: // LEN_HI
                     s_expected_len |= ((uint16_t)byte << 8);
                     if (s_expected_len == 0 || s_expected_len > sizeof(s_reassembly_buffer)) {
-                        ESP_LOGW(TAG, "Dropping invalid USB frame length: %u", s_expected_len);
+                        s_pending_bad_len = s_expected_len;
                         s_rx_state = 0;
                     } else {
                         s_current_len = 0;
@@ -213,8 +303,9 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
 }
 
 esp_err_t optifi_usb_start(QueueHandle_t receive_queue) {
-    ESP_LOGI(TAG, "Initializing Software TinyUSB Stack with Custom Descriptors...");
+    ESP_LOGI(TAG, "Initializing Software TinyUSB Stack with Static Pool (%d slots)...", OPTIFI_USB_POOL_SLOTS);
     s_receive_queue = receive_queue;
+    optifi_usb_init_pool();
     if (!s_tx_mutex) s_tx_mutex = xSemaphoreCreateMutex();
     if (!s_tx_cb_sem) s_tx_cb_sem = xSemaphoreCreateBinary();
 
