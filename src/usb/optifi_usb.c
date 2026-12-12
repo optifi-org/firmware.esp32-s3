@@ -46,7 +46,7 @@ static const tusb_desc_device_t descriptor_config = {
     .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor = OPTIFI_USB_VID,
     .idProduct = OPTIFI_USB_PID,
-    .bcdDevice = 0x0100,
+    .bcdDevice = 0x0101,
     .iManufacturer = 0x01,
     .iProduct = 0x02,
     .iSerialNumber = 0x03,
@@ -57,7 +57,7 @@ static const tusb_desc_device_t descriptor_config = {
 #define EPNUM_VENDOR_OUT     0x01
 #define EPNUM_VENDOR_IN      0x81
 #define MS_OS_20_VENDOR_CODE 0x01
-#define MS_OS_20_DESC_LEN    0xB2
+#define MS_OS_20_DESC_LEN    0xA2
 #define BOS_TOTAL_LEN        (TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
 
 static const uint8_t config_descriptor[] = {
@@ -70,18 +70,11 @@ static const uint8_t s_desc_bos[] = {
     TUD_BOS_MS_OS_20_DESCRIPTOR(MS_OS_20_DESC_LEN, MS_OS_20_VENDOR_CODE),
 };
 
+// Single-interface non-composite device: feature descriptors follow Set Header directly (no config/function subsets).
 static const uint8_t s_desc_ms_os_20[] = {
     // Set header: length, type, Windows version (Win 8.1+ = 0x06030000), total length
     U16_TO_U8S_LE(0x000A), U16_TO_U8S_LE(MS_OS_20_SET_HEADER_DESCRIPTOR),
     U32_TO_U8S_LE(0x06030000), U16_TO_U8S_LE(MS_OS_20_DESC_LEN),
-
-    // Configuration subset header (config index 0)
-    U16_TO_U8S_LE(0x0008), U16_TO_U8S_LE(MS_OS_20_SUBSET_HEADER_CONFIGURATION),
-    0, 0, U16_TO_U8S_LE(MS_OS_20_DESC_LEN - 0x0A),
-
-    // Function subset header (vendor interface 0)
-    U16_TO_U8S_LE(0x0008), U16_TO_U8S_LE(MS_OS_20_SUBSET_HEADER_FUNCTION),
-    0, 0, U16_TO_U8S_LE(MS_OS_20_DESC_LEN - 0x0A - 0x08),
 
     // MS OS 2.0 Compatible ID descriptor: WINUSB
     U16_TO_U8S_LE(0x0014), U16_TO_U8S_LE(MS_OS_20_FEATURE_COMPATBLE_ID),
@@ -89,7 +82,7 @@ static const uint8_t s_desc_ms_os_20[] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 
     // MS OS 2.0 Registry property descriptor: DeviceInterfaceGUIDs
-    U16_TO_U8S_LE(MS_OS_20_DESC_LEN - 0x0A - 0x08 - 0x08 - 0x14), U16_TO_U8S_LE(MS_OS_20_FEATURE_REG_PROPERTY),
+    U16_TO_U8S_LE(MS_OS_20_DESC_LEN - 0x0A - 0x14), U16_TO_U8S_LE(MS_OS_20_FEATURE_REG_PROPERTY),
     U16_TO_U8S_LE(0x0007), U16_TO_U8S_LE(0x002A),
     'D', 0x00, 'e', 0x00, 'v', 0x00, 'i', 0x00, 'c', 0x00, 'e', 0x00, 'I', 0x00, 'n', 0x00, 't', 0x00, 'e', 0x00,
     'r', 0x00, 'f', 0x00, 'a', 0x00, 'c', 0x00, 'e', 0x00, 'G', 0x00, 'U', 0x00, 'I', 0x00, 'D', 0x00, 's', 0x00, 0x00, 0x00,
