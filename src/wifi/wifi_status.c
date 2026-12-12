@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
@@ -313,9 +314,14 @@ bool optifi_wifi_consume_scan_results(char *out_csv, size_t out_cap) {
         return true;
     }
 
-    wifi_ap_record_t records[12];
     uint16_t fetch = ap_count > 12 ? 12 : ap_count;
-    if (esp_wifi_scan_get_ap_records(&fetch, records) != ESP_OK) {
+    wifi_ap_record_t *records = (wifi_ap_record_t *)heap_caps_malloc(
+        (size_t)fetch * sizeof(wifi_ap_record_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!records) {
+        records = (wifi_ap_record_t *)heap_caps_malloc((size_t)fetch * sizeof(wifi_ap_record_t), MALLOC_CAP_DEFAULT);
+    }
+    if (!records || esp_wifi_scan_get_ap_records(&fetch, records) != ESP_OK) {
+        if (records) heap_caps_free(records);
         out_csv[0] = '\0';
         return true;
     }
@@ -337,6 +343,7 @@ bool optifi_wifi_consume_scan_results(char *out_csv, size_t out_cap) {
         }
         used += (size_t)n;
     }
+    heap_caps_free(records);
     return true;
 }
 
@@ -355,16 +362,28 @@ bool optifi_wifi_consume_scan_results_bin(uint8_t *out_buf, size_t out_cap, size
         return true;
     }
 
-    wifi_ap_record_t records[16];
-    uint16_t fetch = ap_count > 16 ? 16 : ap_count;
-    if (esp_wifi_scan_get_ap_records(&fetch, records) != ESP_OK) {
+    uint16_t fetch = ap_count > OPTIFI_MAX_SCAN_AP ? OPTIFI_MAX_SCAN_AP : ap_count;
+    wifi_ap_record_t *records = (wifi_ap_record_t *)heap_caps_malloc(
+        (size_t)fetch * sizeof(wifi_ap_record_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!records) {
+        records = (wifi_ap_record_t *)heap_caps_malloc((size_t)fetch * sizeof(wifi_ap_record_t), MALLOC_CAP_DEFAULT);
+    }
+    optifi_bin_scan_entry_t *entries = (optifi_bin_scan_entry_t *)heap_caps_malloc(
+        OPTIFI_MAX_SCAN_AP * sizeof(optifi_bin_scan_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!entries) {
+        entries = (optifi_bin_scan_entry_t *)heap_caps_malloc(
+            OPTIFI_MAX_SCAN_AP * sizeof(optifi_bin_scan_entry_t), MALLOC_CAP_DEFAULT);
+    }
+
+    if (!records || !entries || esp_wifi_scan_get_ap_records(&fetch, records) != ESP_OK) {
+        if (records) heap_caps_free(records);
+        if (entries) heap_caps_free(entries);
         out_buf[0] = 0;
         out_buf[1] = 0;
         *out_len = 2;
         return true;
     }
 
-    optifi_bin_scan_entry_t entries[OPTIFI_MAX_SCAN_AP];
     uint8_t unique_count = 0;
     for (uint16_t i = 0; i < fetch; i++) {
         if (records[i].ssid[0] == '\0') {
@@ -414,6 +433,8 @@ bool optifi_wifi_consume_scan_results_bin(uint8_t *out_buf, size_t out_cap, size
         memcpy(out_buf + 2, entries, (size_t)unique_count * sizeof(optifi_bin_scan_entry_t));
     }
     *out_len = 2 + (size_t)unique_count * sizeof(optifi_bin_scan_entry_t);
+    heap_caps_free(records);
+    heap_caps_free(entries);
     return true;
 }
 

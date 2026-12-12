@@ -14,12 +14,13 @@
 #include "class/vendor/vendor_device.h"
 #include "driver/gpio.h"
 #include "freertos/semphr.h"
-#include "esp_wifi.h"
 
 static const char *TAG = "optifi_usb";
 static QueueHandle_t s_receive_queue;
-static QueueHandle_t s_batch_pool = NULL;
-static optifi_usb_rx_batch_t *s_pool_slab = NULL;
+static QueueHandle_t s_hot_pool = NULL;
+static QueueHandle_t s_burst_pool = NULL;
+static optifi_usb_rx_batch_t *s_hot_slab = NULL;
+static optifi_usb_rx_batch_t *s_burst_slab = NULL;
 static SemaphoreHandle_t s_tx_mutex = NULL;
 static SemaphoreHandle_t s_tx_cb_sem = NULL;
 static volatile bool s_scan_requested = false;
@@ -27,7 +28,7 @@ static volatile bool s_forget_wifi_requested = false;
 static volatile bool s_wifi_cfg_pending = false;
 static optifi_bin_wifi_cfg_t s_pending_wifi_cfg = {0};
 static portMUX_TYPE s_cfg_lock = portMUX_INITIALIZER_UNLOCKED;
-static volatile bool s_pending_mode_log = false;
+static volatile bool s_pending_mode_apply = false;
 static volatile uint8_t s_pending_mode_val = OPTIFI_MODE_PERFORMANCE;
 static volatile uint8_t s_power_mode = OPTIFI_MODE_PERFORMANCE;
 static volatile uint16_t s_pending_bad_len = 0;
@@ -69,27 +70,41 @@ static const char* string_desc_arr [] = {
     "OptiFi Vendor Interface",
 };
 
+static void init_pool_tier(QueueHandle_t *out_q, optifi_usb_rx_batch_t **out_slab, uint16_t slots, uint32_t caps) {
+    if (*out_q || slots == 0) return;
+    QueueHandle_t q = xQueueCreate(slots, sizeof(optifi_usb_rx_batch_t *));
+    if (!q) return;
+
+    const size_t total_bytes = (size_t)slots * sizeof(optifi_usb_rx_batch_t);
+    optifi_usb_rx_batch_t *slab = (optifi_usb_rx_batch_t *)heap_caps_malloc(total_bytes, caps);
+    if (!slab) {
+        slab = (optifi_usb_rx_batch_t *)heap_caps_malloc(total_bytes, MALLOC_CAP_DEFAULT);
+    }
+    if (!slab) {
+        vQueueDelete(q);
+        return;
+    }
+
+    for (uint16_t i = 0; i < slots; i++) {
+        optifi_usb_rx_batch_t *slot = &slab[i];
+        xQueueSend(q, &slot, 0);
+    }
+    *out_q = q;
+    *out_slab = slab;
+}
+
 static void optifi_usb_init_pool(void) {
-    if (s_batch_pool) return;
-    s_batch_pool = xQueueCreate(OPTIFI_USB_POOL_SLOTS, sizeof(optifi_usb_rx_batch_t *));
-    if (!s_batch_pool) return;
-
-    const size_t total_bytes = (size_t)OPTIFI_USB_POOL_SLOTS * sizeof(optifi_usb_rx_batch_t);
-    s_pool_slab = (optifi_usb_rx_batch_t *)heap_caps_malloc(total_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_pool_slab) {
-        s_pool_slab = (optifi_usb_rx_batch_t *)heap_caps_malloc(total_bytes, MALLOC_CAP_DEFAULT);
-    }
-    if (!s_pool_slab) return;
-
-    for (size_t i = 0; i < OPTIFI_USB_POOL_SLOTS; i++) {
-        optifi_usb_rx_batch_t *slot = &s_pool_slab[i];
-        xQueueSend(s_batch_pool, &slot, 0);
-    }
+    // Segregated Tiers: Hot data-plane pool in zero-wait Internal SRAM; deep overflow burst pool in Octal PSRAM.
+    init_pool_tier(&s_hot_pool, &s_hot_slab, OPTIFI_USB_HOT_POOL_SLOTS, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    init_pool_tier(&s_burst_pool, &s_burst_slab, OPTIFI_USB_BURST_POOL_SLOTS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
 optifi_usb_rx_batch_t* optifi_alloc_batch(void) {
     optifi_usb_rx_batch_t *batch = NULL;
-    if (s_batch_pool && xQueueReceive(s_batch_pool, &batch, 0) == pdTRUE) {
+    if (s_hot_pool && xQueueReceive(s_hot_pool, &batch, 0) == pdTRUE) {
+        return batch;
+    }
+    if (s_burst_pool && xQueueReceive(s_burst_pool, &batch, 0) == pdTRUE) {
         return batch;
     }
     s_pool_drop_count++;
@@ -99,7 +114,11 @@ optifi_usb_rx_batch_t* optifi_alloc_batch(void) {
 
 void optifi_free_batch(optifi_usb_rx_batch_t* batch) {
     if (!batch) return;
-    if (!s_batch_pool || xQueueSend(s_batch_pool, &batch, 0) != pdTRUE) {
+    const bool is_hot = s_hot_slab &&
+                        batch >= s_hot_slab &&
+                        batch < (s_hot_slab + OPTIFI_USB_HOT_POOL_SLOTS);
+    QueueHandle_t target_q = is_hot ? s_hot_pool : s_burst_pool;
+    if (!target_q || xQueueSend(target_q, &batch, 0) != pdTRUE) {
         s_pool_drop_count++;
         s_pool_drop_total++;
     }
@@ -199,11 +218,6 @@ void optifi_usb_send_scan_bin(const uint8_t *payload, size_t len) {
 }
 
 void optifi_usb_flush_pending_events(void) {
-    if (s_pending_mode_log) {
-        uint8_t mode = s_pending_mode_val;
-        s_pending_mode_log = false;
-        optifi_usb_send_log_bin(OPTIFI_LOG_LVL_INFO, OPTIFI_LOG_TAG_USB, OPTIFI_EVT_ESP_USB_MODE, mode, 0, 0);
-    }
     if (s_pending_bad_len != 0) {
         uint16_t bad = s_pending_bad_len;
         s_pending_bad_len = 0;
@@ -214,6 +228,15 @@ void optifi_usb_flush_pending_events(void) {
         s_pool_drop_count = 0;
         optifi_usb_send_log_bin(OPTIFI_LOG_LVL_WARN, OPTIFI_LOG_TAG_BRIDGE, OPTIFI_EVT_ESP_POOL_DROP, (int32_t)drops, 0, 0);
     }
+}
+
+bool optifi_usb_consume_power_mode(uint8_t *out_mode) {
+    if (!s_pending_mode_apply) return false;
+    s_pending_mode_apply = false;
+    if (out_mode) {
+        *out_mode = s_pending_mode_val;
+    }
+    return true;
 }
 
 bool optifi_usb_consume_scan_request(void) {
@@ -242,8 +265,10 @@ bool optifi_usb_consume_forget_wifi(void) {
 }
 
 uint16_t optifi_usb_pool_free_slots(void) {
-    if (!s_batch_pool) return 0;
-    return (uint16_t)uxQueueMessagesWaiting(s_batch_pool);
+    uint16_t total = 0;
+    if (s_hot_pool) total += (uint16_t)uxQueueMessagesWaiting(s_hot_pool);
+    if (s_burst_pool) total += (uint16_t)uxQueueMessagesWaiting(s_burst_pool);
+    return total;
 }
 
 uint32_t optifi_usb_pool_drops_total(void) {
@@ -330,12 +355,9 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
                     break;
                 case 6: // CTRL_VAL
                     if (s_ctrl_sub == OPTIFI_CTRL_SET_MODE) {
-                        if (byte == OPTIFI_MODE_PERFORMANCE) esp_wifi_set_ps(WIFI_PS_NONE);
-                        else if (byte == OPTIFI_MODE_BALANCED) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-                        else if (byte == OPTIFI_MODE_SAVER) esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
                         s_power_mode = byte;
                         s_pending_mode_val = byte;
-                        s_pending_mode_log = true;
+                        s_pending_mode_apply = true;
                     } else if (s_ctrl_sub == OPTIFI_CTRL_SCAN) {
                         s_scan_requested = true;
                     } else if (s_ctrl_sub == OPTIFI_CTRL_FORGET_WIFI) {
@@ -364,7 +386,8 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
 }
 
 esp_err_t optifi_usb_start(QueueHandle_t receive_queue) {
-    ESP_LOGI(TAG, "Initializing Software TinyUSB Stack with Static Pool (%d slots)...", OPTIFI_USB_POOL_SLOTS);
+    ESP_LOGI(TAG, "Initializing TinyUSB Stack (Hot=%d SRAM, Burst=%d PSRAM)...",
+             OPTIFI_USB_HOT_POOL_SLOTS, OPTIFI_USB_BURST_POOL_SLOTS);
     s_receive_queue = receive_queue;
     optifi_usb_init_pool();
     if (!s_tx_mutex) s_tx_mutex = xSemaphoreCreateMutex();

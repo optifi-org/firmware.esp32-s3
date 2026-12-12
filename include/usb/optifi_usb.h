@@ -38,6 +38,7 @@ void optifi_usb_send_scan_bin(const uint8_t *payload, size_t len);
 bool optifi_usb_consume_scan_request(void);
 bool optifi_usb_consume_wifi_cfg(optifi_bin_wifi_cfg_t *out_cfg);
 bool optifi_usb_consume_forget_wifi(void);
+bool optifi_usb_consume_power_mode(uint8_t *out_mode);
 uint16_t optifi_usb_pool_free_slots(void);
 uint32_t optifi_usb_pool_drops_total(void);
 uint8_t optifi_usb_get_power_mode(void);
