@@ -34,5 +34,11 @@ void optifi_usb_send_log_bin(uint8_t level, uint8_t tag_id, uint16_t event_id,
                              int32_t arg0, int32_t arg1, int32_t arg2);
 void optifi_usb_send_wifi_bin(const optifi_bin_wifi_status_t *wifi);
 void optifi_usb_send_sys_bin(const optifi_bin_sys_stats_t *sys);
+void optifi_usb_send_scan_bin(const uint8_t *payload, size_t len);
 bool optifi_usb_consume_scan_request(void);
+bool optifi_usb_consume_wifi_cfg(optifi_bin_wifi_cfg_t *out_cfg);
+bool optifi_usb_consume_forget_wifi(void);
+uint16_t optifi_usb_pool_free_slots(void);
+uint32_t optifi_usb_pool_drops_total(void);
+uint8_t optifi_usb_get_power_mode(void);
 void optifi_usb_flush_pending_events(void);

@@ -12,5 +12,6 @@
 
 void remember_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port, uint16_t remote_port);
 bool find_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port, uint16_t remote_port);
+uint16_t nat_active_count(void);
 
 #endif // OPTIFI_NAT_H

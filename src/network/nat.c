@@ -76,3 +76,15 @@ bool find_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port, uin
     portEXIT_CRITICAL(&s_nat_lock);
     return false;
 }
+
+uint16_t nat_active_count(void) {
+    uint16_t active = 0;
+    portENTER_CRITICAL(&s_nat_lock);
+    for (size_t i = 0; i < MAX_NAT_ENTRIES; i++) {
+        if (s_nat_map[i].active) {
+            active++;
+        }
+    }
+    portEXIT_CRITICAL(&s_nat_lock);
+    return active;
+}

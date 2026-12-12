@@ -23,10 +23,16 @@ static optifi_usb_rx_batch_t *s_pool_slab = NULL;
 static SemaphoreHandle_t s_tx_mutex = NULL;
 static SemaphoreHandle_t s_tx_cb_sem = NULL;
 static volatile bool s_scan_requested = false;
+static volatile bool s_forget_wifi_requested = false;
+static volatile bool s_wifi_cfg_pending = false;
+static optifi_bin_wifi_cfg_t s_pending_wifi_cfg = {0};
+static portMUX_TYPE s_cfg_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_pending_mode_log = false;
-static volatile uint8_t s_pending_mode_val = 0;
+static volatile uint8_t s_pending_mode_val = OPTIFI_MODE_PERFORMANCE;
+static volatile uint8_t s_power_mode = OPTIFI_MODE_PERFORMANCE;
 static volatile uint16_t s_pending_bad_len = 0;
 static volatile uint32_t s_pool_drop_count = 0;
+static volatile uint32_t s_pool_drop_total = 0;
 
 // --- USB Descriptors ---
 static const tusb_desc_device_t descriptor_config = {
@@ -87,6 +93,7 @@ optifi_usb_rx_batch_t* optifi_alloc_batch(void) {
         return batch;
     }
     s_pool_drop_count++;
+    s_pool_drop_total++;
     return NULL;
 }
 
@@ -94,6 +101,7 @@ void optifi_free_batch(optifi_usb_rx_batch_t* batch) {
     if (!batch) return;
     if (!s_batch_pool || xQueueSend(s_batch_pool, &batch, 0) != pdTRUE) {
         s_pool_drop_count++;
+        s_pool_drop_total++;
     }
 }
 
@@ -185,6 +193,11 @@ void optifi_usb_send_sys_bin(const optifi_bin_sys_stats_t *sys) {
     optifi_usb_send_frame_ex(OPTIFI_PKT_SYS_BIN, (const uint8_t *)sys, sizeof(*sys), true);
 }
 
+void optifi_usb_send_scan_bin(const uint8_t *payload, size_t len) {
+    if (!payload || len == 0) return;
+    optifi_usb_send_frame_ex(OPTIFI_PKT_SCAN_BIN, payload, len, true);
+}
+
 void optifi_usb_flush_pending_events(void) {
     if (s_pending_mode_log) {
         uint8_t mode = s_pending_mode_val;
@@ -207,6 +220,38 @@ bool optifi_usb_consume_scan_request(void) {
     if (!s_scan_requested) return false;
     s_scan_requested = false;
     return true;
+}
+
+bool optifi_usb_consume_wifi_cfg(optifi_bin_wifi_cfg_t *out_cfg) {
+    if (!out_cfg) return false;
+    bool got = false;
+    portENTER_CRITICAL(&s_cfg_lock);
+    if (s_wifi_cfg_pending) {
+        *out_cfg = s_pending_wifi_cfg;
+        s_wifi_cfg_pending = false;
+        got = true;
+    }
+    portEXIT_CRITICAL(&s_cfg_lock);
+    return got;
+}
+
+bool optifi_usb_consume_forget_wifi(void) {
+    if (!s_forget_wifi_requested) return false;
+    s_forget_wifi_requested = false;
+    return true;
+}
+
+uint16_t optifi_usb_pool_free_slots(void) {
+    if (!s_batch_pool) return 0;
+    return (uint16_t)uxQueueMessagesWaiting(s_batch_pool);
+}
+
+uint32_t optifi_usb_pool_drops_total(void) {
+    return s_pool_drop_total;
+}
+
+uint8_t optifi_usb_get_power_mode(void) {
+    return s_power_mode;
 }
 
 static uint8_t s_rx_state = 0; // 0=M0, 1=M1, 2=M2, 3=M3, 4=TYPE, 5=CTRL_SUB, 6=CTRL_VAL, 7=LEN_LO, 8=LEN_HI, 9=PAYLOAD
@@ -237,12 +282,25 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
                 s_current_len += (uint16_t)copy_len;
                 i += copy_len;
                 if (s_current_len >= s_expected_len) {
-                    optifi_usb_rx_batch_t* batch = optifi_alloc_batch();
-                    if (batch) {
-                        memcpy(batch->bytes, s_reassembly_buffer, s_expected_len);
-                        batch->length = s_expected_len;
-                        if (xQueueSend(s_receive_queue, &batch, 0) != pdTRUE) {
-                            optifi_free_batch(batch);
+                    if (s_pending_type == OPTIFI_PKT_WIFI_CFG) {
+                        if (s_expected_len == sizeof(optifi_bin_wifi_cfg_t)) {
+                            portENTER_CRITICAL(&s_cfg_lock);
+                            memcpy(&s_pending_wifi_cfg, s_reassembly_buffer, sizeof(s_pending_wifi_cfg));
+                            s_pending_wifi_cfg.ssid[sizeof(s_pending_wifi_cfg.ssid) - 1] = '\0';
+                            s_pending_wifi_cfg.password[sizeof(s_pending_wifi_cfg.password) - 1] = '\0';
+                            s_wifi_cfg_pending = true;
+                            portEXIT_CRITICAL(&s_cfg_lock);
+                        } else {
+                            s_pending_bad_len = s_expected_len;
+                        }
+                    } else {
+                        optifi_usb_rx_batch_t* batch = optifi_alloc_batch();
+                        if (batch) {
+                            memcpy(batch->bytes, s_reassembly_buffer, s_expected_len);
+                            batch->length = s_expected_len;
+                            if (xQueueSend(s_receive_queue, &batch, 0) != pdTRUE) {
+                                optifi_free_batch(batch);
+                            }
                         }
                     }
                     s_rx_state = 0;
@@ -260,7 +318,7 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
                     s_pending_type = byte;
                     if (s_pending_type == OPTIFI_PKT_CONTROL) {
                         s_rx_state = 5;
-                    } else if (s_pending_type == OPTIFI_PKT_DATA) {
+                    } else if (s_pending_type == OPTIFI_PKT_DATA || s_pending_type == OPTIFI_PKT_WIFI_CFG) {
                         s_rx_state = 7;
                     } else {
                         s_rx_state = 0;
@@ -275,10 +333,13 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
                         if (byte == OPTIFI_MODE_PERFORMANCE) esp_wifi_set_ps(WIFI_PS_NONE);
                         else if (byte == OPTIFI_MODE_BALANCED) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
                         else if (byte == OPTIFI_MODE_SAVER) esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+                        s_power_mode = byte;
                         s_pending_mode_val = byte;
                         s_pending_mode_log = true;
                     } else if (s_ctrl_sub == OPTIFI_CTRL_SCAN) {
                         s_scan_requested = true;
+                    } else if (s_ctrl_sub == OPTIFI_CTRL_FORGET_WIFI) {
+                        s_forget_wifi_requested = true;
                     }
                     s_rx_state = 0;
                     break;
