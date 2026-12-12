@@ -69,6 +69,20 @@ void tud_vendor_tx_cb(uint8_t itf, uint32_t sent_bytes) {
     }
 }
 
+static void optifi_usb_write_chunked(const uint8_t *buf, size_t len) {
+    uint32_t written = 0;
+    while (written < len && tud_ready()) {
+        uint32_t avail = tud_vendor_n_write_available(0);
+        if (avail > 0) {
+            uint32_t to_write = (len - written > avail) ? avail : (uint32_t)(len - written);
+            written += tud_vendor_n_write(0, buf + written, to_write);
+        } else {
+            tud_vendor_n_write_flush(0);
+            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(5));
+        }
+    }
+}
+
 static void optifi_usb_send_frame(uint8_t pkt_type, const uint8_t *data, size_t len) {
     if (!tud_ready() || !data || len == 0 || len > UINT16_MAX) return;
 
@@ -81,28 +95,10 @@ static void optifi_usb_send_frame(uint8_t pkt_type, const uint8_t *data, size_t 
 
     if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
 
-    uint32_t written = 0;
-    while (written < sizeof(hdr) && tud_ready()) {
-        uint32_t avail = tud_vendor_n_write_available(0);
-        if (avail > 0) {
-            uint32_t to_write = (sizeof(hdr) - written > avail) ? avail : sizeof(hdr) - written;
-            written += tud_vendor_n_write(0, hdr + written, to_write);
-            tud_vendor_n_write_flush(0);
-        } else {
-            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(10));
-        }
-    }
-
-    written = 0;
-    while (written < len && tud_ready()) {
-        uint32_t avail = tud_vendor_n_write_available(0);
-        if (avail > 0) {
-            uint32_t to_write = (len - written > avail) ? avail : len - written;
-            written += tud_vendor_n_write(0, data + written, to_write);
-            tud_vendor_n_write_flush(0);
-        } else {
-            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(10));
-        }
+    optifi_usb_write_chunked(hdr, sizeof(hdr));
+    optifi_usb_write_chunked(data, len);
+    if (tud_ready()) {
+        tud_vendor_n_write_flush(0);
     }
 
     if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
@@ -136,13 +132,35 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
     uint32_t available = tud_vendor_n_available(itf);
     if (available == 0) return;
 
-    uint8_t temp_buf[64];
+    uint8_t temp_buf[512];
     while (available > 0) {
         uint32_t to_read = (available > sizeof(temp_buf)) ? sizeof(temp_buf) : available;
         uint32_t actually_read = tud_vendor_n_read(itf, temp_buf, to_read);
 
-        for (uint32_t i = 0; i < actually_read; i++) {
-            uint8_t byte = temp_buf[i];
+        uint32_t i = 0;
+        while (i < actually_read) {
+            if (s_rx_state == 9) {
+                uint32_t needed = (uint32_t)(s_expected_len - s_current_len);
+                uint32_t avail_chunk = actually_read - i;
+                uint32_t copy_len = (avail_chunk < needed) ? avail_chunk : needed;
+                memcpy(s_reassembly_buffer + s_current_len, temp_buf + i, copy_len);
+                s_current_len += (uint16_t)copy_len;
+                i += copy_len;
+                if (s_current_len >= s_expected_len) {
+                    optifi_usb_rx_batch_t* batch = optifi_alloc_batch();
+                    if (batch) {
+                        memcpy(batch->bytes, s_reassembly_buffer, s_expected_len);
+                        batch->length = s_expected_len;
+                        if (xQueueSend(s_receive_queue, &batch, 0) != pdTRUE) {
+                            optifi_free_batch(batch);
+                        }
+                    }
+                    s_rx_state = 0;
+                }
+                continue;
+            }
+
+            uint8_t byte = temp_buf[i++];
             switch (s_rx_state) {
                 case 0: if (byte == 'O') s_rx_state = 1; break;
                 case 1: s_rx_state = (byte == 'P') ? 2 : 0; break;
@@ -186,20 +204,6 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize) {
                     } else {
                         s_current_len = 0;
                         s_rx_state = 9;
-                    }
-                    break;
-                case 9: // PAYLOAD
-                    s_reassembly_buffer[s_current_len++] = byte;
-                    if (s_current_len >= s_expected_len) {
-                        optifi_usb_rx_batch_t* batch = optifi_alloc_batch();
-                        if (batch) {
-                            memcpy(batch->bytes, s_reassembly_buffer, s_expected_len);
-                            batch->length = s_expected_len;
-                            if (xQueueSend(s_receive_queue, &batch, 0) != pdTRUE) {
-                                optifi_free_batch(batch);
-                            }
-                        }
-                        s_rx_state = 0;
                     }
                     break;
             }

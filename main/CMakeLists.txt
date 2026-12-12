@@ -6,7 +6,7 @@ file(GLOB_RECURSE SRC_FILES "../src/*.c")
 idf_component_register(
     SRCS ${SRC_FILES}
     INCLUDE_DIRS "../include/core" "../include/usb" "../include/wifi" "../include/network"
-    PRIV_REQUIRES esp_event esp_netif esp_timer esp_wifi nvs_flash esp_tinyusb lwip)
+    PRIV_REQUIRES esp_event esp_netif esp_timer esp_wifi nvs_flash esp_tinyusb lwip app_update bootloader_support spi_flash)
 
 if(DEFINED OPTIFI_OVERRIDE_DIR AND NOT "${OPTIFI_OVERRIDE_DIR}" STREQUAL "")
     target_include_directories(${COMPONENT_LIB} PUBLIC "${OPTIFI_OVERRIDE_DIR}")

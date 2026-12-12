@@ -10,6 +10,10 @@
 #include "freertos/queue.h"
 #include "esp_system.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_ota_ops.h"
+#include "esp_image_format.h"
+#include "esp_flash.h"
 #include "nvs_flash.h"
 #include "esp_netif.h"
 #include "esp_event.h"
@@ -20,18 +24,47 @@
 
 static const char *TAG = "optifi_main";
 
+static void read_flash_metrics(uint32_t *out_app_bytes, uint32_t *out_part_bytes, uint32_t *out_flash_bytes) {
+    *out_app_bytes = 0;
+    *out_part_bytes = 0;
+    *out_flash_bytes = 0;
+
+    uint32_t chip_flash = 0;
+    if (esp_flash_get_size(NULL, &chip_flash) == ESP_OK) {
+        *out_flash_bytes = chip_flash;
+    }
+
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (running) {
+        *out_part_bytes = running->size;
+        esp_partition_pos_t pos = {
+            .offset = running->address,
+            .size = running->size,
+        };
+        esp_image_metadata_t meta = {0};
+        if (esp_image_get_metadata(&pos, &meta) == ESP_OK) {
+            *out_app_bytes = meta.image_len;
+        }
+    }
+}
+
 void app_main(void) {
     nvs_flash_init();
     esp_netif_init();
     esp_event_loop_create_default();
 
-    QueueHandle_t rx_q = xQueueCreate(32, sizeof(optifi_usb_rx_batch_t *));
+    uint32_t app_bytes = 0;
+    uint32_t part_bytes = 0;
+    uint32_t flash_bytes = 0;
+    read_flash_metrics(&app_bytes, &part_bytes, &flash_bytes);
+
+    QueueHandle_t rx_q = xQueueCreate(64, sizeof(optifi_usb_rx_batch_t *));
     if (!rx_q) {
         ESP_LOGE(TAG, "Failed to create USB RX Queue");
         return;
     }
 
-    s_wifi_to_usb_queue = xQueueCreate(32, sizeof(void *));
+    s_wifi_to_usb_queue = xQueueCreate(64, sizeof(void *));
     optifi_usb_start(rx_q);
     init_usb_netif();
     optifi_wifi_start();
@@ -86,8 +119,34 @@ void app_main(void) {
             optifi_usb_send_status_frame(status_buf);
         }
 
+        if (loop_ticks % 4 == 0) {
+            const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+            const size_t int_total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+            const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+            const size_t psram_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+            snprintf(
+                status_buf,
+                sizeof(status_buf),
+                "ESP_SYS|%u|%u|%u|%u|%lu|%lu|%lu",
+                (unsigned)int_free,
+                (unsigned)int_total,
+                (unsigned)psram_free,
+                (unsigned)psram_total,
+                (unsigned long)app_bytes,
+                (unsigned long)part_bytes,
+                (unsigned long)flash_bytes);
+            optifi_usb_send_status_frame(status_buf);
+        }
+
         if (loop_ticks % 10 == 0) {
-            ESP_LOGI(TAG, "STATS | RX:%lu | TX:%lu | WIFI:%d", g_rx_cnt, g_tx_cnt, optifi_wifi_is_connected() ? 1 : 0);
+            ESP_LOGI(
+                TAG,
+                "STATS | RX:%lu | TX:%lu | WIFI:%d | HEAP:%u/%u",
+                g_rx_cnt,
+                g_tx_cnt,
+                optifi_wifi_is_connected() ? 1 : 0,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         }
 
         loop_ticks++;
