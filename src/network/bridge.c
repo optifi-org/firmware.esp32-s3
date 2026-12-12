@@ -80,22 +80,34 @@ static bool translate_outbound_wifi_frame(struct pbuf *p) {
     if (!s_lwip_wifi_netif || p->tot_len > OPTIFI_USB_MAX_RX_BATCH_SIZE || p->tot_len < 34) return false;
 
     const bool single_pbuf = (p->next == NULL && p->len == p->tot_len);
-    uint8_t stack_frame[OPTIFI_USB_MAX_RX_BATCH_SIZE];
-    uint8_t *frame = single_pbuf ? (uint8_t *)p->payload : stack_frame;
+    optifi_usb_rx_batch_t *scratch = NULL;
+    uint8_t *frame = (uint8_t *)p->payload;
     if (!single_pbuf) {
+        scratch = optifi_alloc_batch();
+        if (!scratch) return false;
+        frame = scratch->bytes;
         pbuf_copy_partial(p, frame, p->tot_len, 0);
     }
-    if (frame[12] != 0x08 || frame[13] != 0x00) return false;
+    if (frame[12] != 0x08 || frame[13] != 0x00) {
+        if (scratch) optifi_free_batch(scratch);
+        return false;
+    }
 
     uint8_t *ip = &frame[14];
     uint8_t ihl = (ip[0] & 0x0F) * 4;
     uint16_t ip_len = read_be16(&ip[2]);
-    if (ihl < 20 || p->tot_len < (uint16_t)(14 + ip_len)) return false;
+    if (ihl < 20 || p->tot_len < (uint16_t)(14 + ip_len)) {
+        if (scratch) optifi_free_batch(scratch);
+        return false;
+    }
 
     uint8_t proto = ip[9];
     uint32_t src_ip;
     memcpy(&src_ip, &ip[12], sizeof(src_ip));
-    if (src_ip != USB_HOST_IP_BE) return false;
+    if (src_ip != USB_HOST_IP_BE) {
+        if (scratch) optifi_free_batch(scratch);
+        return false;
+    }
 
     uint16_t host_port = 0;
     uint16_t remote_port = 0;
@@ -110,6 +122,7 @@ static bool translate_outbound_wifi_frame(struct pbuf *p) {
         host_port = read_be16(&l4[0]);
         remote_port = read_be16(&l4[2]);
     } else {
+        if (scratch) optifi_free_batch(scratch);
         return false;
     }
 
@@ -117,8 +130,9 @@ static bool translate_outbound_wifi_frame(struct pbuf *p) {
     const uint8_t *wifi_ip_bytes = (const uint8_t *)netif_ip4_addr(s_lwip_wifi_netif);
     rewrite_nat_ipv4_in_frame(ip, ihl, proto, 12, wifi_ip_bytes);
 
-    if (!single_pbuf) {
+    if (scratch) {
         pbuf_take(p, frame, p->tot_len);
+        optifi_free_batch(scratch);
     }
     return true;
 }

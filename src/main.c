@@ -72,7 +72,7 @@ void app_main(void) {
 
     // Start USB bridge tasks immediately so host ARP & status telemetry operate even while Wi-Fi associates.
     find_lwip_netifs();
-    xTaskCreatePinnedToCore(usb_processing_task, "urx", 4096, rx_q, 20, NULL, 1);
+    xTaskCreatePinnedToCore(usb_processing_task, "urx", 6144, rx_q, 20, NULL, 1);
     xTaskCreatePinnedToCore(usb_tx_task, "utx", 4096, NULL, 20, NULL, 1);
 
     extern uint32_t g_rx_cnt;
