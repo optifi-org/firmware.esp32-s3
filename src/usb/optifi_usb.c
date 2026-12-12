@@ -114,7 +114,7 @@ static void optifi_usb_write_chunked(const uint8_t *buf, size_t len) {
             written += tud_vendor_n_write(0, buf + written, to_write);
         } else {
             tud_vendor_n_write_flush(0);
-            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(2));
+            xSemaphoreTake(s_tx_cb_sem, pdMS_TO_TICKS(1));
         }
     }
 }

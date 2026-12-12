@@ -5,6 +5,8 @@
  */
 
 #include "nat.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include <stddef.h>
 
 typedef struct {
@@ -19,8 +21,10 @@ typedef struct {
 #define MAX_NAT_ENTRIES 256
 static nat_mapping_t s_nat_map[MAX_NAT_ENTRIES];
 static uint32_t s_nat_lru_counter = 0;
+static portMUX_TYPE s_nat_lock = portMUX_INITIALIZER_UNLOCKED;
 
 void remember_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port, uint16_t remote_port) {
+    portENTER_CRITICAL(&s_nat_lock);
     s_nat_lru_counter++;
     size_t slot = 0;
     uint32_t oldest = 0xFFFFFFFF;
@@ -32,6 +36,7 @@ void remember_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port,
             s_nat_map[i].host_port == host_port &&
             s_nat_map[i].remote_port == remote_port) {
             s_nat_map[i].last_used = s_nat_lru_counter;
+            portEXIT_CRITICAL(&s_nat_lock);
             return;
         }
         if (!s_nat_map[i].active) {
@@ -51,9 +56,11 @@ void remember_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port,
         .host_port = host_port,
         .remote_port = remote_port
     };
+    portEXIT_CRITICAL(&s_nat_lock);
 }
 
 bool find_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port, uint16_t remote_port) {
+    portENTER_CRITICAL(&s_nat_lock);
     s_nat_lru_counter++;
     for (size_t i = 0; i < MAX_NAT_ENTRIES; i++) {
         if (s_nat_map[i].active &&
@@ -62,8 +69,10 @@ bool find_nat_mapping(uint8_t proto, uint32_t remote_ip, uint16_t host_port, uin
             s_nat_map[i].host_port == host_port &&
             s_nat_map[i].remote_port == remote_port) {
             s_nat_map[i].last_used = s_nat_lru_counter;
+            portEXIT_CRITICAL(&s_nat_lock);
             return true;
         }
     }
+    portEXIT_CRITICAL(&s_nat_lock);
     return false;
 }

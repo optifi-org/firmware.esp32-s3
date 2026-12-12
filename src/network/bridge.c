@@ -30,39 +30,6 @@ static const uint8_t HOST_MAC[6] = { 0x02, 0x00, 0x00, 0x13, 0x37, 0x00 };
 static const uint8_t USB_MAC[6] = { 0x02, 0x00, 0x00, 0x13, 0x37, 0x01 };
 static const uint32_t USB_HOST_IP_BE = PP_HTONL(LWIP_MAKEU32(10, 137, 137, 1));
 
-static uint16_t checksum16(const void *data, size_t len) {
-    const uint8_t *bytes = (const uint8_t *)data;
-    uint32_t sum = 0;
-
-    while (len > 1) {
-        sum += ((uint16_t)bytes[0] << 8) | bytes[1];
-        bytes += 2;
-        len -= 2;
-    }
-    if (len) sum += ((uint16_t)bytes[0] << 8);
-
-    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-    return (uint16_t)~sum;
-}
-
-static uint16_t l4_checksum(const uint8_t *ip, size_t ip_len, uint8_t proto) {
-    uint32_t sum = 0;
-    uint16_t l4_len = ((uint16_t)ip[2] << 8) | ip[3];
-    uint8_t ihl = (ip[0] & 0x0F) * 4;
-    l4_len -= ihl;
-    const uint8_t *l4 = ip + ihl;
-
-    for (int i = 12; i < 20; i += 2) sum += ((uint16_t)ip[i] << 8) | ip[i + 1];
-    sum += proto;
-    sum += l4_len;
-
-    for (uint16_t i = 0; i + 1 < l4_len; i += 2) sum += ((uint16_t)l4[i] << 8) | l4[i + 1];
-    if (l4_len & 1) sum += ((uint16_t)l4[l4_len - 1] << 8);
-
-    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-    return (uint16_t)~sum;
-}
-
 static uint16_t read_be16(const uint8_t *p) {
     return ((uint16_t)p[0] << 8) | p[1];
 }
@@ -72,17 +39,58 @@ static void write_be16(uint8_t *p, uint16_t v) {
     p[1] = (uint8_t)v;
 }
 
-static bool translate_outbound_wifi_frame(struct pbuf *p) {
-    if (!s_lwip_wifi_netif || p->tot_len > OPTIFI_USB_MAX_RX_BATCH_SIZE) return false;
+// RFC 1624 O(1) incremental checksum update when rewriting a 4-byte IPv4 address.
+static uint16_t rfc1624_replace_ipv4(uint16_t old_cksum, const uint8_t old_ip[4], const uint8_t new_ip[4]) {
+    uint32_t sum = (uint16_t)(~old_cksum);
+    sum += (uint16_t)(~read_be16(&old_ip[0]));
+    sum += read_be16(&new_ip[0]);
+    sum += (uint16_t)(~read_be16(&old_ip[2]));
+    sum += read_be16(&new_ip[2]);
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+    }
+    return (uint16_t)(~sum);
+}
 
-    uint8_t frame[OPTIFI_USB_MAX_RX_BATCH_SIZE];
-    pbuf_copy_partial(p, frame, p->tot_len, 0);
-    if (p->tot_len < 34 || frame[12] != 0x08 || frame[13] != 0x00) return false;
+static void rewrite_nat_ipv4_in_frame(uint8_t *ip, uint8_t ihl, uint8_t proto, size_t addr_offset, const uint8_t new_ip[4]) {
+    uint8_t old_ip[4];
+    memcpy(old_ip, &ip[addr_offset], sizeof(old_ip));
+    memcpy(&ip[addr_offset], new_ip, 4);
+
+    const uint16_t old_ip_cksum = read_be16(&ip[10]);
+    write_be16(&ip[10], rfc1624_replace_ipv4(old_ip_cksum, old_ip, new_ip));
+
+    uint8_t *l4 = ip + ihl;
+    if (proto == IP_PROTO_TCP) {
+        const uint16_t old_tcp_cksum = read_be16(&l4[16]);
+        write_be16(&l4[16], rfc1624_replace_ipv4(old_tcp_cksum, old_ip, new_ip));
+    } else if (proto == IP_PROTO_UDP) {
+        const uint16_t old_udp_cksum = read_be16(&l4[6]);
+        if (old_udp_cksum != 0) {
+            uint16_t updated = rfc1624_replace_ipv4(old_udp_cksum, old_ip, new_ip);
+            if (updated == 0) {
+                updated = 0xFFFF;
+            }
+            write_be16(&l4[6], updated);
+        }
+    }
+}
+
+static bool translate_outbound_wifi_frame(struct pbuf *p) {
+    if (!s_lwip_wifi_netif || p->tot_len > OPTIFI_USB_MAX_RX_BATCH_SIZE || p->tot_len < 34) return false;
+
+    const bool single_pbuf = (p->next == NULL && p->len == p->tot_len);
+    uint8_t stack_frame[OPTIFI_USB_MAX_RX_BATCH_SIZE];
+    uint8_t *frame = single_pbuf ? (uint8_t *)p->payload : stack_frame;
+    if (!single_pbuf) {
+        pbuf_copy_partial(p, frame, p->tot_len, 0);
+    }
+    if (frame[12] != 0x08 || frame[13] != 0x00) return false;
 
     uint8_t *ip = &frame[14];
     uint8_t ihl = (ip[0] & 0x0F) * 4;
     uint16_t ip_len = read_be16(&ip[2]);
-    if (ihl < 20 || p->tot_len < 14 + ip_len) return false;
+    if (ihl < 20 || p->tot_len < (uint16_t)(14 + ip_len)) return false;
 
     uint8_t proto = ip[9];
     uint32_t src_ip;
@@ -97,7 +105,8 @@ static bool translate_outbound_wifi_frame(struct pbuf *p) {
     uint8_t *l4 = ip + ihl;
     if (proto == IP_PROTO_ICMP && ip_len >= ihl + 8) {
         host_port = read_be16(&l4[4]);
-    } else if ((proto == IP_PROTO_TCP || proto == IP_PROTO_UDP) && ip_len >= ihl + 8) {
+    } else if ((proto == IP_PROTO_TCP && ip_len >= ihl + 20) ||
+               (proto == IP_PROTO_UDP && ip_len >= ihl + 8)) {
         host_port = read_be16(&l4[0]);
         remote_port = read_be16(&l4[2]);
     } else {
@@ -105,91 +114,64 @@ static bool translate_outbound_wifi_frame(struct pbuf *p) {
     }
 
     remember_nat_mapping(proto, remote_ip, host_port, remote_port);
-    /* Replace the *source* IP (originally USB host) with the bridge Wi-Fi IP */
-    memcpy(&ip[12], netif_ip4_addr(s_lwip_wifi_netif), sizeof(uint32_t));
-    ip[10] = 0;
-    ip[11] = 0;
-    write_be16(&ip[10], checksum16(ip, ihl));
+    const uint8_t *wifi_ip_bytes = (const uint8_t *)netif_ip4_addr(s_lwip_wifi_netif);
+    rewrite_nat_ipv4_in_frame(ip, ihl, proto, 12, wifi_ip_bytes);
 
-    if (proto == IP_PROTO_ICMP) {
-        l4[2] = 0;
-        l4[3] = 0;
-        write_be16(&l4[2], checksum16(l4, ip_len - ihl));
-    } else if (proto == IP_PROTO_TCP) {
-        l4[16] = 0;
-        l4[17] = 0;
-        write_be16(&l4[16], l4_checksum(ip, ip_len, proto));
-    } else if (proto == IP_PROTO_UDP) {
-        l4[6] = 0;
-        l4[7] = 0;
-        write_be16(&l4[6], l4_checksum(ip, ip_len, proto));
+    if (!single_pbuf) {
+        pbuf_take(p, frame, p->tot_len);
     }
-
-    pbuf_take(p, frame, p->tot_len);
     return true;
 }
 
 static bool forward_inbound_wifi_reply(struct pbuf *p) {
-    if (!s_lwip_wifi_netif || p->tot_len > OPTIFI_USB_MAX_RX_BATCH_SIZE) return false;
+    if (!s_lwip_wifi_netif || p->tot_len > OPTIFI_USB_MAX_RX_BATCH_SIZE || p->tot_len < 34) return false;
 
-    uint8_t frame[OPTIFI_USB_MAX_RX_BATCH_SIZE];
-    pbuf_copy_partial(p, frame, p->tot_len, 0);
-    if (p->tot_len < 34 || frame[12] != 0x08 || frame[13] != 0x00) return false;
+    // Inspect only up to Ethernet + max IPv4 header + L4 ports before touching full payload.
+    uint8_t hdr_probe[84];
+    const uint16_t probe_len = p->tot_len < sizeof(hdr_probe) ? p->tot_len : (uint16_t)sizeof(hdr_probe);
+    pbuf_copy_partial(p, hdr_probe, probe_len, 0);
+    if (hdr_probe[12] != 0x08 || hdr_probe[13] != 0x00) return false;
 
-    uint8_t *ip = &frame[14];
-    uint8_t ihl = (ip[0] & 0x0F) * 4;
-    uint16_t ip_len = read_be16(&ip[2]);
-    if (ihl < 20 || p->tot_len < 14 + ip_len) return false;
+    const uint8_t *ip_probe = &hdr_probe[14];
+    const uint8_t ihl = (ip_probe[0] & 0x0F) * 4;
+    const uint16_t ip_len = read_be16(&ip_probe[2]);
+    if (ihl < 20 || p->tot_len < (uint16_t)(14 + ip_len) || (size_t)(14 + ihl + 8) > probe_len) return false;
 
     uint32_t wifi_ip;
     memcpy(&wifi_ip, netif_ip4_addr(s_lwip_wifi_netif), sizeof(wifi_ip));
     uint32_t dst_ip;
-    memcpy(&dst_ip, &ip[16], sizeof(dst_ip));
+    memcpy(&dst_ip, &ip_probe[16], sizeof(dst_ip));
     if (dst_ip != wifi_ip) return false;
 
-    uint8_t proto = ip[9];
-    uint8_t *l4 = ip + ihl;
+    const uint8_t proto = ip_probe[9];
+    const uint8_t *l4_probe = ip_probe + ihl;
     uint16_t host_port = 0;
     uint16_t remote_port = 0;
     uint32_t remote_ip;
-    memcpy(&remote_ip, &ip[12], sizeof(remote_ip));
+    memcpy(&remote_ip, &ip_probe[12], sizeof(remote_ip));
 
     if (proto == IP_PROTO_ICMP) {
-        // Single-host NAT: Forward all ICMP directly to the host
-        // No port lookup needed.
-    } else if ((proto == IP_PROTO_TCP || proto == IP_PROTO_UDP) && ip_len >= ihl + 8) {
-        remote_port = read_be16(&l4[0]);
-        host_port = read_be16(&l4[2]);
+        // Single-host NAT: forward ICMP directly to host.
+    } else if ((proto == IP_PROTO_TCP && ip_len >= ihl + 20) ||
+               (proto == IP_PROTO_UDP && ip_len >= ihl + 8)) {
+        remote_port = read_be16(&l4_probe[0]);
+        host_port = read_be16(&l4_probe[2]);
         if (!find_nat_mapping(proto, remote_ip, host_port, remote_port)) return false;
     } else {
         return false;
     }
 
-    memcpy(&frame[0], HOST_MAC, sizeof(HOST_MAC));
-    memcpy(&frame[6], USB_MAC, sizeof(USB_MAC));
-    memcpy(&ip[16], &USB_HOST_IP_BE, sizeof(USB_HOST_IP_BE));
-    ip[10] = 0;
-    ip[11] = 0;
-    write_be16(&ip[10], checksum16(ip, ihl));
-
-    if (proto == IP_PROTO_ICMP) {
-        l4[2] = 0;
-        l4[3] = 0;
-        write_be16(&l4[2], checksum16(l4, ip_len - ihl));
-    } else if (proto == IP_PROTO_TCP) {
-        l4[16] = 0;
-        l4[17] = 0;
-        write_be16(&l4[16], l4_checksum(ip, ip_len, proto));
-    } else if (proto == IP_PROTO_UDP) {
-        l4[6] = 0;
-        l4[7] = 0;
-        write_be16(&l4[6], l4_checksum(ip, ip_len, proto));
-    }
-
     optifi_usb_rx_batch_t *batch = optifi_alloc_batch();
     if (!batch) return false;
-    memcpy(batch->bytes, frame, p->tot_len);
+    pbuf_copy_partial(p, batch->bytes, p->tot_len, 0);
     batch->length = p->tot_len;
+
+    uint8_t *frame = batch->bytes;
+    uint8_t *ip = &frame[14];
+    memcpy(&frame[0], HOST_MAC, sizeof(HOST_MAC));
+    memcpy(&frame[6], USB_MAC, sizeof(USB_MAC));
+    rewrite_nat_ipv4_in_frame(ip, ihl, proto, 16, (const uint8_t *)&USB_HOST_IP_BE);
+
     if (xQueueSend(s_wifi_to_usb_queue, &batch, 0) == pdTRUE) {
         g_tx_cnt++;
     } else {
